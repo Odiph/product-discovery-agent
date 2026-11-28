@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Mapping, Optional, Sequence
 
 from app.coach import coverage_judge, coverage_report, coverage_store, reasoning_client, walked_past
+from app.coach.skips import skipped_question_ids
 from app.coach import missed as missed_mod
 from app.coach import prep as prep_mod
 from app.coach.context import SurveyItem
@@ -22,8 +23,16 @@ def coverage_tracked(meta: dict) -> bool:
     """Only the live coach writes coverage events. An imported interview, or
     a call recorded with the coach off, has no record of which questions were
     asked -- its silence is not "never asked". A session too old to say
-    (no `coach_enabled` key) keeps the old reading: tracked."""
-    return meta.get("engine") != "import" and meta.get("coach_enabled") is not False
+    (no `coach_enabled` key) keeps the old reading: tracked. A GENERAL coach
+    (`coach_general`, 2026-11-27) had no survey to track, so it is not. Nor is
+    a session where the coach was OFF for any stretch (`coach_was_off`,
+    2026-11-28): the script tracker pauses with it."""
+    return (
+        meta.get("engine") != "import"
+        and meta.get("coach_enabled") is not False
+        and not meta.get("coach_general")
+        and not meta.get("coach_was_off")
+    )
 
 
 def interviews_and_coverage(
@@ -73,6 +82,23 @@ def interviews_and_coverage(
         for question_id in question_ids:
             asked_in.setdefault(question_id, []).append(session_id)
     return guides, asked_in, unconfirmed, untracked, reconstructed
+
+
+def skipped_in(sessions_root) -> "dict[str, list[str]]":
+    """question id -> the interviews where the operator skipped it as already
+    answered and never asked it (2026-11-25). Kept APART from `asked_in`: a
+    skip is an answer that came up unasked, never an ask. Live records only,
+    since only the live overlay can skip."""
+    skipped: "dict[str, list[str]]" = {}
+    for session_id, meta, _asked, live in _interviews(sessions_root):
+        if not coverage_tracked(meta):
+            continue
+        records = [r for r in live if isinstance(r, dict)]
+        asked_ids = set(coverage_report.asked_question_ids(records))
+        for question_id in skipped_question_ids(records):
+            if question_id not in asked_ids:
+                skipped.setdefault(question_id, []).append(session_id)
+    return skipped
 
 
 def _interviews(sessions_root):
@@ -174,5 +200,6 @@ def survey_proposals(survey: "tuple[SurveyItem, ...]", sessions_root: Path,
                                                                             reading=reading)
     return tuple(p for p in prep_mod.item_proposals(survey, asked_in, guides,
                                                     untracked=untracked, reconstructed=reconstructed,
-                                                    read_by_model=frozenset(reading or ()))
+                                                    read_by_model=frozenset(reading or ()),
+                                                    skipped_in=skipped_in(sessions_root))
                  if p.action != prep_mod.KEEP)

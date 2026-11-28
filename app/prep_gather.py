@@ -69,6 +69,7 @@ def gather(context_dir: Path, sessions_root: Path, hypotheses, refs, *, label: s
     plan = prep_mod.build(
         survey=survey,
         asked_in=asked_in,
+        skipped_in=prep_load.skipped_in(sessions_root),
         guides=guides,
         standings=[summary_mod.standing(h, refs, project=label) for h in hypotheses],
         habits=mirror.habits,

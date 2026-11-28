@@ -21,13 +21,6 @@ REM WARNING: never run two interviews at once. Two PyAudio instances on one
 REM machine is an uncatchable Windows access violation that kills the process
 REM -- starting a second one would destroy the first one's session.
 
-REM Relaunch ourselves minimized, once. The /min argument is the re-entry
-REM marker, so this cannot loop.
-if not "%~1"=="/min" (
-  start "Product Discovery Agent -- overlay" /min "%~f0" /min
-  exit /b 0
-)
-
 REM Workspace-relative: %~dp0 is the directory THIS file lives in, so the
 REM script works from any checkout on any machine. Never a drive letter.
 cd /d "%~dp0"
@@ -49,7 +42,26 @@ if not exist "%PY%" (
   exit /b 1
 )
 
-"%PY%" -u -m app overlay
+REM One overlay, ever. Before opening a new console, ask: is one running?
+REM If so it comes forward and this click leaves nothing behind (exit 0). A
+REM 3 means none runs. Only the first pass asks; the relaunch is marked /min.
+if "%~1"=="/min" goto :run
+"%PY%" -m app.overlay.single_instance
+if "%errorlevel%"=="0" exit /b 0
+
+REM Relaunch ourselves minimized, once. The /min argument is the re-entry
+REM marker, so this cannot loop. Any argument (--hidden, from the Startup
+REM shortcut) is passed through as %2.
+start "Product Discovery Agent -- overlay" /min "%~f0" /min %*
+exit /b 0
+
+:run
+"%PY%" -u -m app overlay %2
+REM A clean quit (or a click that only brought the running overlay forward)
+REM closes this window. A failure keeps it open: the last lines are here,
+REM and the full log is in the logs folder.
+if "%errorlevel%"=="0" exit /b 0
 echo.
-echo Overlay exited. Press any key to close this window.
+echo Overlay exited with an error. The log is in the logs folder.
+echo Press any key to close this window.
 pause >nul

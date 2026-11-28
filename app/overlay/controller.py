@@ -14,8 +14,21 @@ import time
 from typing import Any, Callable, Optional, Sequence
 
 from app import project_meta
-from app.overlay.model import STATE_RECORDING, STATE_STOPPING, OverlayState
-from app.overlay.session import SessionEvent
+from app.control import (
+    COACH_MODE_MUTED,
+    COACH_MODE_OFF,
+    COACH_MODE_ON,
+    COMMAND_COACH_HIDE,
+    COMMAND_COACH_MUTE,
+    COMMAND_COACH_OFF,
+    COMMAND_COACH_ON,
+    COMMAND_COACH_UNMUTE,
+    COMMAND_SURVEY_SKIP,
+    COMMAND_SURVEY_UNSKIP,
+)
+from app.overlay.coach_memory import DEFAULT_START, KIND_PROJECT, KIND_UNFILED
+from app.overlay.model import STATE_IDLE, STATE_PICKING, STATE_RECORDING, STATE_STOPPING, OverlayState
+from app.overlay.session import CLEAN_EXIT_MESSAGE, SessionEvent
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +36,19 @@ logger = logging.getLogger(__name__)
 # threshold where a suggestion feels delayed, and far above the rate at which
 # redrawing costs anything -- the window is a dozen labels.
 POLL_INTERVAL_MS = 250
+
+
+class _DefaultCoachMemory:
+    """The defaults, with nothing saved (no settings file wired)."""
+
+    def __init__(self) -> None:
+        self._modes = dict(DEFAULT_START)
+
+    def start_mode(self, kind: str) -> str:
+        return self._modes.get(kind, "on")
+
+    def remember(self, kind: str, mode: str) -> None:
+        self._modes[kind] = mode
 
 
 class OverlayController:
@@ -35,14 +61,27 @@ class OverlayController:
         list_projects: "Callable[[], Sequence[str]]",
         start_session: "Callable[..., Any]",
         clock: "Callable[[], float]" = time.monotonic,
+        coach_memory: "Optional[Any]" = None,
     ) -> None:
         self._window = window
+        # How the coach was last left, per kind (app/overlay/coach_memory.py).
+        # None: the defaults, remembered for this run only.
+        self._coach_memory = coach_memory if coach_memory is not None else _DefaultCoachMemory()
+        self._kind: "Optional[str]" = None
         self._list_projects = list_projects
         self._start_session = start_session
         self._clock = clock
         self._events: "queue.Queue[SessionEvent]" = queue.Queue()
         self._session: "Optional[Any]" = None
         self._started_at: "Optional[float]" = None
+        # Work handed in from other threads (the tray icon, the second-launch
+        # listener), run at the top of `poll` on the Tk thread.
+        self._posted: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._quitting = False
+        self._close_pending: "Optional[Callable[[], None]]" = None
+        # The close the tray's Quit will run if the operator confirms.
+        self._confirm_close: "Optional[Callable[[], None]]" = None
+        self._closed = False
         self.state = OverlayState()
 
     # --- window callbacks -------------------------------------------------
@@ -71,22 +110,33 @@ class OverlayController:
         # to ground a coach in. Two independent derivations of this -- one for
         # the command line, one for what gets drawn -- is exactly how a
         # panel ends up promising a coach that was never started.
-        coached = not project_meta.is_unfiled(project)
+        # Every recording has a coach now (2026-11-27): the unfiled bucket gets
+        # a GENERAL one, with no brief or survey, so it can be switched on live.
+        # Each kind starts the way the operator last left it.
+        general = project_meta.is_unfiled(project)
+        coached = True
+        kind = KIND_UNFILED if general else KIND_PROJECT
+        coach_start = self._coach_memory.start_mode(kind)
         try:
             # `loopback_only` is threaded to BOTH the child and the state for
             # the same reason `coached` is: two independent derivations of one
             # fact is how a panel ends up describing a recording that is not
             # the one running.
             self._session = self._start_session(
-                project, self._events, coached=coached, loopback_only=loopback_only
+                project, self._events, coached=coached, loopback_only=loopback_only,
+                general_coach=general, coach_start=coach_start,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("starting the interview failed error_type=%s", type(exc).__name__)
             self._render(self.state.failed(f"could not start: {type(exc).__name__}"))
             return
         self._started_at = self._clock()
+        self._kind = kind
         self._render(
-            self.state.recording(project, coached=coached, loopback_only=loopback_only)
+            self.state.recording(
+                project, coached=coached, loopback_only=loopback_only,
+                general=general, coach_mode=coach_start,
+            )
         )
 
     def on_mic_toggled(self) -> None:
@@ -109,6 +159,56 @@ class OverlayController:
             session.set_microphone(enabled)
         self._render(self.state.with_microphone(enabled))
 
+    # --- the coach and script controls (2026-11-25) ------------------------
+
+    def _controls_live(self) -> bool:
+        """Recording, with a coach. Every coach and skip control is ignored
+        otherwise: an uncoached run has nothing to mute and no script."""
+        return self.state.phase == STATE_RECORDING and self.state.shows_coach_controls
+
+    def _send(self, line: str) -> None:
+        session = self._session
+        if session is not None:
+            session.send_command(line)
+
+    def on_coach_mode(self, mode: str) -> None:
+        """`on`, `muted` or `off`. Optimistic, then corrected by the
+        interview's `[coach-state]` report, like the microphone."""
+        if not self._controls_live() or mode == self.state.coach_mode:
+            return
+        if mode == COACH_MODE_OFF:
+            line = COMMAND_COACH_OFF
+        elif mode == COACH_MODE_MUTED:
+            line = COMMAND_COACH_MUTE
+        elif mode == COACH_MODE_ON:
+            line = COMMAND_COACH_ON if self.state.coach_mode == COACH_MODE_OFF else COMMAND_COACH_UNMUTE
+        else:
+            return
+        self._send(line)
+        self._render(self.state.with_coach_mode(mode))
+
+    def on_coach_hide(self) -> None:
+        if not self._controls_live():
+            return
+        self._send(COMMAND_COACH_HIDE)
+        self._render(self.state.coach_hidden())
+
+    def on_skip(self) -> None:
+        """Skips the question ON SCREEN, by its id, so a coverage change that
+        lands mid-click cannot make the skip hit a different question."""
+        question_id = self.state.next_question_id
+        if not self._controls_live() or question_id is None:
+            return
+        self._send(f"{COMMAND_SURVEY_SKIP} {question_id}")
+        self._render(self.state.skipped(question_id))
+
+    def on_undo_skip(self) -> None:
+        question_id = self.state.undo_question_id
+        if not self._controls_live() or question_id is None:
+            return
+        self._send(f"{COMMAND_SURVEY_UNSKIP} {question_id}")
+        self._render(self.state.undo_used())
+
     def on_stop_pressed(self) -> None:
         """Renders `stopping` BEFORE asking the session to stop.
 
@@ -121,13 +221,111 @@ class OverlayController:
         self._render(self.state.stopping())
         session, self._session = self._session, None
         if session is not None:
-            session.stop()
+            try:
+                session.stop()
+            except Exception as exc:  # noqa: BLE001 -- the overlay must never stay "stopping" forever
+                logger.warning("stopping the interview failed error_type=%s", type(exc).__name__)
+                # `stop` normally queues `exited` itself; when it raised, nothing
+                # will, and the overlay (and a pending Quit) would wait forever.
+                self._events.put(SessionEvent(
+                    kind="exited",
+                    message=f"could not stop the interview cleanly ({type(exc).__name__}) -- check the transcript's tail",
+                ))
+
+    # --- the tray -----------------------------------------------------------
+
+    def post(self, action: "Callable[[], None]") -> None:
+        """Thread-safe: queue `action` to run on the Tk thread at the next
+        `poll`. Every tkinter call must happen on the thread that made the
+        window, and the tray and the second-launch listener have their own."""
+        self._posted.put(action)
+
+    def on_show_requested(self) -> None:
+        """The tray icon or a second launch: bring the overlay forward. When
+        idle with nothing to say, open straight at the project list (the
+        user, 2026-11-25: "tray just opens the project picker"). An error on
+        screen is KEPT -- it is the one message saying why the last interview
+        died -- and the list is one click away. Mid-pick or mid-interview,
+        only bring the window forward."""
+        self._window.show()
+        if self.state.phase == STATE_IDLE and self.state.error in (None, CLEAN_EXIT_MESSAGE):
+            # "closed" is how a clean stop reports itself, not an error.
+            self.on_record_pressed()
+
+    def on_hide_requested(self) -> None:
+        """Escape while idle or picking hides to the tray. A live interview is
+        never hidden: the operator must always see that it is recording."""
+        if self.state.phase in (STATE_IDLE, STATE_PICKING):
+            self._window.hide()
+
+    def on_quit_requested(self, close: "Callable[[], None]") -> None:
+        """Quit at once: Ctrl+Escape, a confirmed tray Quit, or the no-tray
+        fallback. (The tray's own Quit asks first mid-recording, through
+        `on_tray_quit_requested`.) A live interview is stopped
+        cleanly first -- `on_stop_pressed` returns once the child is closed --
+        and a stop already under way is never asked for twice."""
+        if self._quitting:
+            return
+        self._quitting = True
+        if self.state.phase == STATE_RECORDING:
+            # Returns once the child is closed (`InterviewSession.stop` blocks).
+            self.on_stop_pressed()
+        if self.state.phase == STATE_STOPPING and self._events.empty():
+            # The interview's exit has not arrived yet. Never release the
+            # window (and with it the single-instance mutex) while it may
+            # still be live: close when its `exited` event is applied, in poll.
+            self._close_pending = close
+            return
+        self._close(close)
+
+    def on_tray_quit_requested(self, close: "Callable[[], None]") -> None:
+        """The tray's Quit. Mid-recording it ASKS, on the overlay brought to
+        the front, and the recording carries on until the operator answers:
+        a menu item one slip away from "Open" must not end an interview
+        unseen (the user, 2026-11-27). Otherwise it quits as before."""
+        if self.state.phase != STATE_RECORDING:
+            self.on_quit_requested(close)
+            return
+        self._confirm_close = close
+        self._window.show()
+        self._render(self.state.asking_to_quit())
+
+    def on_quit_confirmed(self) -> None:
+        close, self._confirm_close = self._confirm_close, None
+        if close is None or not self.state.quit_confirming:
+            return  # the question is gone (the interview ended, or was stopped)
+        self.on_quit_requested(close)
+
+    def on_quit_cancelled(self) -> None:
+        self._confirm_close = None
+        if self.state.quit_confirming:
+            self._render(self.state.quit_declined())
+
+    def _close(self, close: "Callable[[], None]") -> None:
+        self._closed = True
+        close()
 
     # --- the tick ---------------------------------------------------------
 
     def poll(self) -> None:
         """Drains every queued event, then advances the clock. Called on a
         timer from the tkinter main loop."""
+        if self._closed:
+            return
+        while True:
+            try:
+                action = self._posted.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                action()
+            except Exception as exc:  # noqa: BLE001 -- one bad request must not stop the clock
+                logger.warning("overlay request failed error_type=%s", type(exc).__name__)
+            if self._closed:
+                # The window is gone (Quit): rendering it again would only put
+                # a false "poll failed" line in the crash log.
+                return
+
         drained = False
         while True:
             try:
@@ -145,6 +343,9 @@ class OverlayController:
 
         if drained:
             self._window.render(self.state)
+        if self._close_pending is not None and self.state.phase not in (STATE_RECORDING, STATE_STOPPING):
+            close, self._close_pending = self._close_pending, None
+            self._close(close)
 
     def _apply(self, event: SessionEvent) -> None:
         if event.kind == "wire" and event.payload is not None:
@@ -157,6 +358,18 @@ class OverlayController:
             # it must be correctable, or a device that failed to re-open leaves
             # the panel reading "MIC ON" over a closed microphone.
             self.state = self.state.with_microphone(bool(event.payload["enabled"]))
+            return
+        if event.kind == "coach" and event.payload is not None:
+            # AUTHORITATIVE, like the microphone report above. And remembered:
+            # the next recording of this kind starts the way this one was LEFT
+            # (what the interview reached, never what was clicked).
+            mode = str(event.payload["mode"])
+            self.state = self.state.with_coach_mode(mode)
+            if self._kind is not None:
+                try:
+                    self._coach_memory.remember(self._kind, mode)
+                except Exception as exc:  # noqa: BLE001 -- a convenience must never stop the overlay
+                    logger.warning("remembering the coach mode failed error_type=%s", type(exc).__name__)
             return
         if event.kind == "started":
             return
@@ -172,6 +385,7 @@ class OverlayController:
         if event.kind == "exited":
             self._started_at = None
             self._session = None
+            self._confirm_close = None  # any question about quitting is moot now
             self.state = OverlayState(error=event.message)
 
     def _render(self, state: OverlayState) -> None:

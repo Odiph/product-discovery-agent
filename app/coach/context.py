@@ -342,9 +342,14 @@ def load_grounded_brief(
     context_dir: "Path | str",
     *,
     extra_fact_dirs: "Sequence[tuple[str, Path | str]]",
+    skipped_sink: "Optional[list[Any]]" = None,
 ) -> "tuple[ContextItem, ...]":
     """`load_brief` plus facts drawn from other project nodes in the same
     hierarchy.
+
+    `skipped_sink` is passed to every `corpus.load_facts` call this makes (own
+    node and every extra one): `None` keeps strict loading, a list skips bad
+    facts into it (the live `start` path only).
 
     `extra_fact_dirs` is a sequence of `(source_node, context_dir)` pairs and
     has **no default**, on purpose. The forcing function gate 22 applied to
@@ -407,7 +412,7 @@ def load_grounded_brief(
         if (directory / corpus.FACTS_FILENAME).is_file():
             sourced_facts.extend(
                 (source_node, fact)
-                for fact in corpus.load_facts(directory, sessions_root=None)
+                for fact in corpus.load_facts(directory, sessions_root=None, skipped_sink=skipped_sink)
             )
         # Hypotheses from every source are scoring input only. They widen
         # what counts as relevant; they are never presented as this

@@ -94,6 +94,7 @@ def item_proposals(
     untracked: "Collection[str]" = frozenset(),
     reconstructed: "Collection[str]" = frozenset(),
     read_by_model: "Collection[str]" = frozenset(),
+    skipped_in: "Optional[dict[str, Sequence[str]]]" = None,
 ) -> "tuple[ItemProposal, ...]":
     """`asked_in`: question id -> the interviews that asked it. `guides`:
     interview -> the question ids its guide held (None when the session kept
@@ -119,7 +120,13 @@ def item_proposals(
     match. The same one-way rule: no recall measurement on real interviews
     justifies reading the model's silence as "never asked" yet (the mock
     interviews measure the word match, and the model only live). Only the
-    label differs."""
+    label differs.
+
+    `skipped_in` (2026-11-25): question id -> the interviews where the operator
+    skipped it live because the answer had already come up. Never counted as
+    asked; a question only ever skipped is "answered without being asked",
+    never "never asked"."""
+    skipped_in = skipped_in or {}
     untracked, reconstructed = frozenset(untracked), frozenset(reconstructed)
     read_by_model = frozenset(read_by_model) & reconstructed
     proposals = []
@@ -127,6 +134,8 @@ def item_proposals(
         eligible = [s for s, ids in guides.items()
                     if s not in untracked and (ids is None or item.id in ids)]
         times = len([s for s in asked_in.get(item.id, ()) if s in eligible])
+        skips = len([s for s in skipped_in.get(item.id, ()) if s in eligible])
+        skipped_note = f", skipped as answered in {skips}" if skips else ""
         rebuilt = sum(1 for s in eligible if s in reconstructed)
         by_model = sum(1 for s in eligible if s in read_by_model)
         recorded = len(eligible) - rebuilt
@@ -134,7 +143,10 @@ def item_proposals(
         missed_by = ("the transcript match misses a question asked in other words" if rebuilt > by_model else
                      "the model's reading of the transcript can miss one too")
         floor = "at least " if rebuilt else ""
-        if recorded >= MIN_INTERVIEWS_FOR_COVERAGE and times == 0:
+        if times == 0 and skips:
+            action, reason = KEEP, (f"answered without being asked (you skipped it) in {skips} of the "
+                                    f"{len(eligible)} interviews that had it{left_out}")
+        elif recorded >= MIN_INTERVIEWS_FOR_COVERAGE and times == 0:
             action, reason = MOVE_EARLIER, (f"never asked in the {len(eligible)} interviews that had it: "
                                             f"move it earlier, or drop it if it no longer matters{left_out}")
         elif eligible and times == 0 and rebuilt:
@@ -149,7 +161,8 @@ def item_proposals(
         elif not eligible:
             action, reason = KEEP, "new since the last interview"
         else:
-            action, reason = KEEP, f"asked in {floor}{times} of the {len(eligible)} interviews that had it{left_out}"
+            action, reason = KEEP, (f"asked in {floor}{times} of the {len(eligible)} interviews that had it"
+                                    f"{skipped_note}{left_out}")
         proposals.append(ItemProposal(item.id, item.order, item.text, action, reason))
     return tuple(proposals)
 
@@ -247,6 +260,7 @@ def build(
     raised_from: "Sequence" = (),
     extracted_interviews: int = 0,
     tree: TreeHoles = TreeHoles(),
+    skipped_in: "Optional[dict[str, Sequence[str]]]" = None,
 ) -> Prep:
     """`raised_from`: `missed.Report.topics`; `extracted_interviews`: its
     `interviews`; `tree`: `prep_tree.load`'s holes."""
@@ -259,7 +273,7 @@ def build(
     )
     return Prep(
         items=item_proposals(survey, asked_in, guides, untracked=untracked, reconstructed=reconstructed,
-                             read_by_model=read_by_model),
+                             read_by_model=read_by_model, skipped_in=skipped_in),
         gaps=hypothesis_gaps(standings),
         avoid=avoid,
         follow=follow,

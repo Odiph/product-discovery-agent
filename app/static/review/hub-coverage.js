@@ -44,6 +44,9 @@
     note.textContent = session.asked.length + " of " + session.total
       + " survey questions were asked in this interview.";
     listed(host, "Asked", session.asked, "asked");
+    // Moved past live because the answer had already come up: never asked,
+    // so never counted in the line above, and not "not asked" either.
+    listed(host, "Skipped by you (answered already)", session.skipped || [], "skipped");
     listed(host, "Not asked", session.unasked, "unasked");
   }
 
@@ -82,11 +85,20 @@
     }
   }
 
+  // A question only ever skipped as answered was never ASKED, so the line that
+  // says every question was covered must not claim it was (2026-11-25).
+  function everyQuestion(project) {
+    var skipped = project.skipped_somewhere || 0;
+    return skipped
+      ? "Every survey question has been asked, or skipped by you as already answered (" + skipped + "),"
+      : "Every survey question has been asked";
+  }
+
   function allLive(project, host) {
     var where = " in any of the " + plural(project.sessions_read, "interview") + " under this project.";
     var never = project.never_asked || [];
     if (!never.length) {
-      host.appendChild(el("p", "note", "Every survey question has been asked at least once across "
+      host.appendChild(el("p", "note", everyQuestion(project) + " at least once across "
         + plural(project.sessions_read, "interview") + "."));
       return;
     }
@@ -98,7 +110,7 @@
   function someUnread(project, from, host) {
     var missing = project.not_found || [];
     if (!missing.length) {
-      host.appendChild(el("p", "note", "Every survey question has been asked at least once across "
+      host.appendChild(el("p", "note", everyQuestion(project) + " at least once across "
         + plural(project.sessions_read, "interview") + " (" + from.unread + " with no live record: "
         + from.breakdown + ")."));
       return;

@@ -77,3 +77,7 @@ pypdf==6.21.4
 # version faster-whisper was already resolving to, not 19.x: pip-audit clean
 # on 2026-11-14.
 av==18.0.0
+# The overlay's Windows tray icon (app/overlay/tray.py), added 2026-11-26.
+# Pillow, which it draws with and which reads the .ico, is its own declared
+# dependency and is not pinned separately (gate three).
+pystray==0.19.5

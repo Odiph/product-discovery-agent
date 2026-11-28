@@ -94,10 +94,14 @@ class Plan:
     """Human-readable lines for matches at OTHER nodes; reported, not deleted."""
     registered_after: "tuple[str, ...]"
     """Hypothesis ids whose pre-registration boundary names this session."""
+    log_files: "tuple[Path, ...]" = ()
+    """Overlay crash logs (`logs/overlay-*.log`) that name this session
+    (2026-11-28): a log holds no transcript text, but it is a record that this
+    interview happened, with its time and devices, so it goes too."""
 
     @property
     def found_anything(self) -> bool:
-        return bool(self.session_dir or self.rows or self.kb_doc_ids or self.digest_entries)
+        return bool(self.session_dir or self.rows or self.kb_doc_ids or self.digest_entries or self.log_files)
 
 
 @dataclass
@@ -158,7 +162,24 @@ def _registered_after(context_dir: Path, session_id: str) -> "tuple[str, ...]":
     return tuple(h.id for h in hypotheses if session_id in h.criterion_registered_after)
 
 
-def plan(session_id: str, node: Node, *, other_nodes: Sequence[Node] = ()) -> Plan:
+def _logs_naming(logs_dir: Optional[Path], session_id: str) -> "tuple[Path, ...]":
+    if logs_dir is None or not Path(logs_dir).is_dir():
+        return ()
+    found = []
+    # The id as a whole word: `20261128T100005` must not take the log of its
+    # same-second neighbour `20261128T100005-1`.
+    exact = re.compile(rf"(?<![\w-]){re.escape(session_id)}(?![\w-])")
+    for path in sorted(Path(logs_dir).glob("overlay-*.log")):
+        try:
+            if exact.search(path.read_text(encoding="utf-8", errors="replace")):
+                found.append(path)
+        except OSError:
+            continue
+    return tuple(found)
+
+
+def plan(session_id: str, node: Node, *, other_nodes: Sequence[Node] = (),
+         logs_dir: Optional[Path] = None) -> Plan:
     """Everything `apply` would delete. Reads only."""
     session_id = validate_session_id(session_id)
     unreadable: "list[tuple[str, str]]" = []
@@ -207,6 +228,7 @@ def plan(session_id: str, node: Node, *, other_nodes: Sequence[Node] = ()) -> Pl
         unreadable=tuple(unreadable),
         elsewhere=_elsewhere(session_id, other_nodes),
         registered_after=_registered_after(node.context_dir, session_id),
+        log_files=_logs_naming(logs_dir, session_id),
     )
 
 
@@ -308,6 +330,13 @@ def apply(the_plan: Plan) -> Outcome:
             outcome.removed.append(f"{removed} row(s) from {name}")
         except (OSError, ValueError) as exc:
             outcome.failed.append(f"{node.context_dir / name}: {type(exc).__name__} (left untouched)")
+
+    for log_file in the_plan.log_files:
+        try:
+            log_file.unlink()
+            outcome.removed.append(f"overlay log {log_file}")
+        except OSError as exc:
+            outcome.failed.append(f"overlay log {log_file}: {type(exc).__name__} (is the overlay still open?)")
 
     if the_plan.session_dir is not None:
         outcome_line = _remove_session_dir(the_plan.session_dir)

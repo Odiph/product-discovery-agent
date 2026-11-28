@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+import faulthandler
 import json
 import logging
 import os
@@ -51,7 +52,15 @@ from app import config as config_mod
 from app import project_meta
 from app import projects as projects_mod
 from app.interrupt import ignore_stop_signals, install_stop_handler
-from app.control import ControlChannel, MicrophoneState, microphone_state_line
+from app.control import (
+    COACH_MODE_OFF,
+    COACH_MODE_ON,
+    COACH_MODES,
+    ControlChannel,
+    MicrophoneState,
+    coach_state_line,
+    microphone_state_line,
+)
 from app.capture.devices import (
     DeviceInfo,
     DeviceOpenError,
@@ -86,6 +95,7 @@ from app.coach.context import ContextItem, ContextValidationError, SurveyItem
 from app.coach.coverage import CoverageDetector, CoverageState
 from app.coach.pipeline import SuggestionPipeline
 from app.coach.trigger import TurnTrigger
+from app import shortcut as shortcut_mod
 from app import (
     coverage_cli, demo_cli, setup_cli, evidence_cli, extract_all as extract_all_mod, import_cli, kb_cli, mirror_cli, missed_cli,
     prep_cli, process_cli, themes_cli, tree_cli,
@@ -111,6 +121,8 @@ from app.web import console as web_console
 from app.web import review as web_review
 from app.web import server as web_server
 from app.web.hub import ConnectionHub, survey_payload
+from app.coach.controls import make_control_handlers
+from app.coach.skips import SkipLedger
 from app.web.survey_hold import SurveyDisplayHold
 from app.web.join import create_join
 from app.web.status import StatusBoard, StreamHealth, derive_status
@@ -354,12 +366,17 @@ def _schedule_survey_broadcast(
     store: SessionStore,
     survey: "Sequence[SurveyItem]",
     asked: "frozenset[str]",
+    skipped: "frozenset[str]",
 ) -> None:
-    """The schedule-and-forget thread->asyncio bridge both survey callbacks
+    """`skipped` is the operator's skips (`app/coach/skips.py`), passed on
+    every broadcast: a path that dropped them would put a skipped question
+    back on the panel.
+
+    The schedule-and-forget thread->asyncio bridge both survey callbacks
     below share -- never `.result()`, which would couple a worker thread to a
     sleeping browser's `send()` completing."""
     future = asyncio.run_coroutine_threadsafe(
-        hub.broadcast_survey(survey, asked=asked), loop
+        hub.broadcast_survey(survey, asked=asked, skipped=skipped), loop
     )
 
     def _log_failure(completed: "concurrent.futures.Future") -> None:
@@ -384,6 +401,7 @@ def _survey_broadcast_callback(
     store: SessionStore,
     survey: "Sequence[SurveyItem]",
     hold_provider: "Callable[[], Optional[SurveyDisplayHold]]",
+    skipped_provider: "Callable[[], frozenset[str]]",
 ) -> "Callable[[CoverageState], None]":
     """Builds the `on_change` callback `CoverageDetector` invokes from its OWN
     worker thread when a survey question moves to `asked`.
@@ -411,12 +429,12 @@ def _survey_broadcast_callback(
     def _on_change(state: "CoverageState") -> None:
         hold = hold_provider()
         if hold is None:
-            _schedule_survey_broadcast(loop, hub, store, survey, state.asked)
+            _schedule_survey_broadcast(loop, hub, store, survey, state.asked, skipped_provider())
             return
         to_show = hold.note_coverage_change(state.asked)
         if to_show is None:
             return
-        _schedule_survey_broadcast(loop, hub, store, survey, to_show)
+        _schedule_survey_broadcast(loop, hub, store, survey, to_show, skipped_provider())
 
     return _on_change
 
@@ -427,6 +445,7 @@ def _survey_hold_release_hook(
     store: SessionStore,
     survey: "Sequence[SurveyItem]",
     hold: "SurveyDisplayHold",
+    skipped_provider: "Callable[[], frozenset[str]]",
 ) -> "Callable[[SegmentRecord], None]":
     """The other half of the hold: a finalized segment is what RELEASES a held
     question, so the panel advances when the interviewee answers rather than
@@ -445,7 +464,7 @@ def _survey_hold_release_hook(
         to_show = hold.note_segment(speaker=record.speaker)
         if to_show is None:
             return
-        _schedule_survey_broadcast(loop, hub, store, survey, to_show)
+        _schedule_survey_broadcast(loop, hub, store, survey, to_show, skipped_provider())
 
     return _on_segment
 
@@ -682,6 +701,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     start.add_argument(
+        "--general-coach",
+        action="store_true",
+        default=False,
+        help=(
+            "Run a GENERAL coach: interviewing advice with no brief, survey, "
+            "rules, notes or past facts, and no context/ read. What the overlay "
+            "uses for an unfiled recording, so its coach can be switched on live. "
+            "Cannot be combined with --no-coach."
+        ),
+    )
+    start.add_argument(
+        "--stop-when-overlay-exits",
+        action="store_true",
+        default=False,
+        help=(
+            "Close the session cleanly when stdin closes. The overlay passes this: "
+            "if the overlay dies, the interview stops instead of recording with no "
+            "window and holding the one-interview lock."
+        ),
+    )
+    start.add_argument(
+        "--coach-start",
+        choices=COACH_MODES,
+        default=COACH_MODE_ON,
+        help=(
+            "the coach's mode when the interview starts (default: on); off makes no "
+            "model call at all, and the script panel pauses until it is turned on"
+        ),
+    )
+    start.add_argument(
         "--no-serve",
         action="store_true",
         default=False,
@@ -757,13 +806,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     _add_project_argument(hub)
 
-    subparsers.add_parser(
+    overlay = subparsers.add_parser(
         "overlay",
         help=(
             "Open the floating record overlay -- translucent, always on top, "
-            "picks a project and runs the interview"
+            "picks a project and runs the interview; lives in the Windows tray"
         ),
     )
+    overlay.add_argument("--hidden", action="store_true",
+                         help="Start in the tray without showing the window (the Startup shortcut)")
+    overlay.add_argument("--show-running", action="store_true",
+                         help="Bring a running overlay forward; exit 0 if one ran, 3 if none")
 
     subparsers.add_parser(
         "console",
@@ -892,6 +945,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     if project_meta.demo_shipped():
         demo_cli.add_parser(subparsers)
     setup_cli.add_parser(subparsers)
+    shortcut_mod.add_parser(subparsers)
     prep_cli.add_parser(subparsers, _add_project_argument)
     process_cli.add_parser(subparsers, _add_project_argument)
     themes_cli.add_parser(subparsers, _add_project_argument)
@@ -1012,6 +1066,7 @@ def _load_coach_context(
     context_dir: Path,
     *,
     extra_fact_dirs: "Sequence[tuple[str, Path]]",
+    skipped_sink: "Optional[list[coach_corpus.SkippedFact]]",
 ) -> "tuple[tuple[ContextItem, ...], tuple[SurveyItem, ...], tuple[coach_corpus.Hypothesis, ...]]":
     """Loads the brief, survey and hypotheses together (04-01-PLAN.md §C6,
     extended by 06-01-PLAN.md §F4) so a failure on any of them fails loudly,
@@ -1029,11 +1084,56 @@ def _load_coach_context(
     (06-02, not this plan) use them on the live path without a second parse
     of `hypotheses.json`."""
     brief = coach_context.load_grounded_brief(
-        context_dir, extra_fact_dirs=extra_fact_dirs
+        context_dir, extra_fact_dirs=extra_fact_dirs, skipped_sink=skipped_sink
     )
     survey = coach_context.load_survey(context_dir)
     hypotheses = coach_corpus.load_hypotheses(context_dir, missing_ok=True)
     return brief, survey, hypotheses
+
+
+def _gated_by_coach_mode(
+    submit: "Callable[[Any], None]", mode_provider: "Callable[[], str]"
+) -> "Callable[[Any], None]":
+    """`submit`, except while the coach is OFF (2026-11-28, the user: off is
+    "truly off"). The script tracker asks the model whether each interviewer
+    segment asked a survey question; with the coach off that is speech sent to
+    the model, so the segment is not passed on and the script panel pauses.
+    Muted still runs (and bills) the coach, so it still runs the tracker."""
+
+    def _submit(record: Any) -> None:
+        if mode_provider() == COACH_MODE_OFF:
+            return
+        submit(record)
+
+    return _submit
+
+
+def _skipped_facts_warning(skipped: "Sequence[coach_corpus.SkippedFact]") -> str:
+    """The one console line for facts `start` skipped. Names the file, the
+    count and the first skip's id and rule -- never a fact's text."""
+    first = skipped[0]
+    files = sorted({item.path for item in skipped})
+    ids = ", ".join(item.id for item in skipped[:5]) + (", ..." if len(skipped) > 5 else "")
+    # Not "re-run extract": extract, the hub and the other post-call readers
+    # load facts.json strictly and refuse the same items (post-impl audit,
+    # 2026-11-26). Fixing or deleting them by hand is what works today.
+    return (
+        f"WARNING: skipped {len(skipped)} fact(s) in {', '.join(files)} that fail validation "
+        f"(first: {first.id}: {first.reason}). The interview runs without them. After the "
+        f"call, fix or delete these items by hand ({ids}): extract and the hub refuse the "
+        f"file until you do."
+    )
+
+
+def _record_skipped_facts(store: SessionStore, skipped: "Sequence[coach_corpus.SkippedFact]") -> None:
+    """Writes `facts-skipped` once the session exists (facts are loaded before
+    it is created). Nothing is written when nothing was skipped."""
+    if not skipped:
+        return
+    store.append_event(
+        event=coach_corpus.EVENT_FACTS_SKIPPED,
+        detail={"count": len(skipped), "ids": [item.id for item in skipped]},
+    )
 
 
 def _knowledge_query(*, brief, survey, hypotheses) -> str:
@@ -1109,6 +1209,16 @@ def _warn_if_context_stale(context_dir: Path, previous_started_at: Optional[date
 
 
 async def _async_main(args: argparse.Namespace) -> int:
+    # Combinations a general coach cannot honour, refused before anything is
+    # resolved. `--read-from` would be recorded in `grounding_sources` as
+    # material the coach could see, when a general coach reads none.
+    if getattr(args, "general_coach", False):
+        if getattr(args, "no_coach", False):
+            print("ERROR: --general-coach and --no-coach cannot be combined", file=sys.stderr)
+            return 2
+        if getattr(args, "read_from", None):
+            print("ERROR: --general-coach reads no project material; drop --read-from", file=sys.stderr)
+            return 2
     cfg = _apply_project(config_mod.load_config(engine_override=args.engine), args)
     extra_fact_dirs = _resolve_extra_fact_dirs(args)
     speakers: tuple[str, ...] = (args.only,) if getattr(args, "only", None) else ALL_SPEAKERS
@@ -1156,12 +1266,18 @@ async def _async_main(args: argparse.Namespace) -> int:
     coach_rules = ""
     coach_knowledge: "tuple[kb_digest.CoachNote, ...]" = ()
     coach_enabled = False
+    coach_general = False
+    general_requested = bool(getattr(args, "general_coach", False))  # combinations refused at the top
     # 06-01-PLAN.md §F4: measured around the CALL SITE, not inside the loader
     # -- `_load_coach_context`'s (and `load_brief`'s) own signature and return
     # type are untouched. This is retrieval's own session-start cost, closing
     # the gap `pipeline.py:268-277`'s per-cycle measurement structurally
     # cannot see -- see `SuggestionPipeline.__init__`'s own docstring.
     coach_context_load_s = 0.0
+    # Facts that fail validation are skipped, not fatal (2026-11-25: one
+    # over-wide span refused the whole file and the call never started).
+    # Recorded as an event once the session store exists, below.
+    skipped_facts: "list[coach_corpus.SkippedFact]" = []
     if getattr(args, "no_coach", False):
         # An EXPLICIT flag, branching BEFORE `build_client()`, and deliberately
         # not reached by tolerating a missing `context/`: a standing test
@@ -1176,6 +1292,20 @@ async def _async_main(args: argparse.Namespace) -> int:
         # thing with a different fix: the operator turned this off, rather than
         # their key being absent.
         print(NO_COACH_NOTICE)
+    elif general_requested:
+        # A coach with nothing to be grounded in, on purpose (an unfiled
+        # recording, 2026-11-27). Reached ONLY by this flag: a project whose
+        # brief or survey cannot load still fails loudly in the branch below.
+        # No context/ is read, so no previous customer's material can reach an
+        # unfiled recording's provenance.
+        try:
+            coach_client = reasoning_client.build_client()
+        except reasoning_client.CoachConfigError as exc:
+            print(f"Coach disabled: {exc}")
+        else:
+            coach_enabled = True
+            coach_general = True
+            print("Coach enabled (general): no brief, survey or past facts.")
     else:
         try:
             coach_client = reasoning_client.build_client()
@@ -1185,7 +1315,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             try:
                 context_load_started = time.perf_counter()
                 coach_brief, coach_survey, coach_hypotheses = _load_coach_context(
-                    cfg.context_dir, extra_fact_dirs=extra_fact_dirs
+                    cfg.context_dir, extra_fact_dirs=extra_fact_dirs, skipped_sink=skipped_facts
                 )
                 coach_rules = coach_process.load_process(cfg.context_dir)
                 coach_knowledge = _load_coach_knowledge(
@@ -1196,6 +1326,8 @@ async def _async_main(args: argparse.Namespace) -> int:
             except (ContextValidationError, coach_corpus.CorpusValidationError) as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 1
+            if skipped_facts:
+                print(_skipped_facts_warning(skipped_facts), file=sys.stderr)
             _warn_if_context_stale(cfg.context_dir, _previous_session_started_at(cfg.sessions_root))
             coach_enabled = True
             print(
@@ -1296,6 +1428,7 @@ async def _async_main(args: argparse.Namespace) -> int:
 
     session_dir = create_session_dir(cfg.sessions_root)
     store = SessionStore(session_dir)
+    _record_skipped_facts(store, skipped_facts)
     metadata = _session_metadata(
         devices,
         engine_name=cfg.engine_name,
@@ -1329,6 +1462,9 @@ async def _async_main(args: argparse.Namespace) -> int:
     )
     store.update_metadata({
         "coach_enabled": coach_enabled,
+        # True only for `--general-coach`: a coach that ran with no grounding,
+        # so a reader can tell it from a grounded one with an empty brief.
+        "coach_general": coach_general,
         "context_brief": [item.model_dump() for item in coach_brief],
         "context_survey": [item.model_dump() for item in coach_survey],
         "coach_grounding": {
@@ -1365,6 +1501,9 @@ async def _async_main(args: argparse.Namespace) -> int:
     # down the survey, and an assumed-empty hold would show question one to an
     # interviewer who is half way through.
     survey_display_hold: Optional[SurveyDisplayHold] = None
+    # The operator's skips of questions already answered (app/coach/skips.py),
+    # replayed from this session's own record like coverage is.
+    skip_ledger: Optional[SkipLedger] = None
     if coach_enabled:
         coverage_detector = CoverageDetector(
             client=coach_client,
@@ -1389,7 +1528,9 @@ async def _async_main(args: argparse.Namespace) -> int:
                 # next line, and a coverage change cannot arrive before
                 # `.start()` below, let alone before the first segment.
                 _survey_broadcast_callback(
-                    loop, hub, store, coach_survey, lambda: survey_display_hold
+                    loop, hub, store, coach_survey, lambda: survey_display_hold,
+                    # Late-binding like the hold: the ledger is built next.
+                    lambda: skip_ledger.skipped if skip_ledger is not None else frozenset(),
                 )
                 if hub is not None else None
             ),
@@ -1397,6 +1538,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         survey_display_hold = SurveyDisplayHold(
             initial_asked=coverage_detector.state.asked
         )
+        skip_ledger = SkipLedger(store, coach_survey)
         coverage_detector.start()
         # Phase 4 (04-02-PLAN.md §D9): the generate->critic pipeline's own
         # worker thread, wired below onto ONLY the interviewee stream's
@@ -1426,6 +1568,9 @@ async def _async_main(args: argparse.Namespace) -> int:
             knowledge=coach_knowledge,
             session_start_grounding_s=coach_context_load_s,
             coverage_state_provider=lambda: coverage_detector.state,
+            # The operator's skips, so the coach stops advancing to a question
+            # already answered (app/coach/skips.py).
+            skipped_provider=lambda: skip_ledger.skipped,
             # `resolve_model()`, not the constant: a `COACH_BASE_URL` pointing
             # at another provider needs a model id that provider recognises,
             # and the dated Anthropic id would be meaningless there.
@@ -1457,6 +1602,12 @@ async def _async_main(args: argparse.Namespace) -> int:
                 if hub is not None else None
             ),
         )
+        coach_start = getattr(args, "coach_start", COACH_MODE_ON)
+        if coach_start != COACH_MODE_ON:
+            # BEFORE the worker starts, so an "off" start never makes one call.
+            # The line tells the overlay the mode the interview actually reached.
+            reached = suggestion_pipeline.set_mode(coach_start, at_start=True)
+            print(coach_state_line(reached), flush=True)
         suggestion_pipeline.start()
         # `turn+3s`, decided by `benchmark/eval/trigger_sim.py` over the real
         # 26-minute transcript: 71 cycles against every-segment's 184, and 81%
@@ -1550,8 +1701,9 @@ async def _async_main(args: argparse.Namespace) -> int:
                 lambda record: feed_watch.note_segment(
                     record.speaker, at_s=_feed_watch_elapsed()
                 ),
-                coverage_detector.submit
-                if coverage_detector is not None and speaker == SPEAKER_INTERVIEWER
+                _gated_by_coach_mode(coverage_detector.submit, lambda: suggestion_pipeline.mode)
+                if coverage_detector is not None and suggestion_pipeline is not None
+                and speaker == SPEAKER_INTERVIEWER
                 else None,
                 turn_trigger.submit if turn_trigger is not None else None,
                 # The next-question hold, on BOTH streams (2026-08-15). This is
@@ -1562,7 +1714,8 @@ async def _async_main(args: argparse.Namespace) -> int:
                 # only what lets an unanswered hold expire, since the timeout is
                 # evaluated lazily and there is no ticker on the server.
                 _survey_hold_release_hook(
-                    loop, hub, store, coach_survey, survey_display_hold
+                    loop, hub, store, coach_survey, survey_display_hold,
+                    lambda: skip_ledger.skipped if skip_ledger is not None else frozenset(),
                 )
                 if (survey_display_hold is not None and hub is not None and loop is not None)
                 else None,
@@ -1681,7 +1834,20 @@ async def _async_main(args: argparse.Namespace) -> int:
         logger.info("microphone %s", "on" if enabled else "off (device released)")
         print(microphone_state_line(microphone.is_on), flush=True)
 
-    control = ControlChannel(sys.stdin, on_microphone=_set_microphone)
+    # The overlay's coach and survey controls (app/coach/controls.py): hide,
+    # mute or turn off the coach, and skip a question already answered. Every
+    # one is a no-op in a run with no coach.
+    def _broadcast_survey_now(asked: "frozenset[str]", skipped: "frozenset[str]") -> None:
+        if hub is not None and loop is not None:
+            _schedule_survey_broadcast(loop, hub, store, coach_survey, asked, skipped)
+
+    on_coach, on_survey = make_control_handlers(
+        store=store, pipeline=suggestion_pipeline, skip_ledger=skip_ledger, hold=survey_display_hold,
+        broadcast=_broadcast_survey_now, emit=lambda line: print(line, flush=True),
+    )
+    control = ControlChannel(
+        sys.stdin, on_microphone=_set_microphone, on_coach=on_coach, on_survey=on_survey
+    )
     control.start()
 
     # 03-02-PLAN.md Task 2 §Q6/§Q7: a laptop-side failure must survive a
@@ -1733,7 +1899,8 @@ async def _async_main(args: argparse.Namespace) -> int:
             # exists to fix, arriving through the reconnect door instead.
             survey_provider=(
                 (lambda: survey_payload(
-                    coach_survey, asked=survey_display_hold.asked_for_display()
+                    coach_survey, asked=survey_display_hold.asked_for_display(),
+                    skipped=skip_ledger.skipped if skip_ledger is not None else frozenset(),
                 ))
                 if survey_display_hold is not None
                 else (lambda: survey_payload(coach_survey, asked=coverage_detector.state.asked))
@@ -1785,10 +1952,18 @@ async def _async_main(args: argparse.Namespace) -> int:
             except Exception as exc:  # noqa: BLE001 -- a browser-open failure must never abort a session
                 logger.warning("browser auto-open failed error_type=%s", type(exc).__name__)
 
+    stop_on_overlay_exit = bool(getattr(args, "stop_when_overlay_exits", False))
     try:
         start_time = time.monotonic()
         while True:
             if args.seconds is not None and (time.monotonic() - start_time) >= args.seconds:
+                break
+            if stop_on_overlay_exit and control.closed.is_set():
+                # The overlay that started this interview is gone (a crash, or
+                # it was killed): its end of stdin closed. Recording on with no
+                # window would also hold the one-interview lock, so nobody could
+                # record again until this process was killed by hand.
+                print("The overlay is gone -- closing the session cleanly.", flush=True)
                 break
             if server is not None and server.should_exit:
                 # e.g. a fatal ASGI error, or uvicorn's own SIGINT handler
@@ -1897,6 +2072,32 @@ async def _async_main(args: argparse.Namespace) -> int:
 
 
 def run_start(args: argparse.Namespace) -> int:
+    """One interview at a time in this Windows logon, however it was started: two
+    PyAudio instances is an uncatchable access violation that destroys the
+    first session. Claimed before anything is opened, released on the way out."""
+    claim = None
+    if os.name == "nt":
+        from app.overlay import single_instance
+
+        claim = single_instance.claim_interview()
+        if claim is None:
+            print(
+                "ERROR: another interview is already recording. Stop it "
+                "first: two recordings at once crash both. If no overlay or "
+                "console shows a recording, an old one may be stuck: close its "
+                "console window, or end the python.exe running `app start` in "
+                "Task Manager.",
+                file=sys.stderr,
+            )
+            return 1
+    try:
+        return _run_start_claimed(args)
+    finally:
+        if claim is not None:
+            claim.release()
+
+
+def _run_start_claimed(args: argparse.Namespace) -> int:
     # BEFORE the interview, not inside it: the overlay stops this process with
     # CTRL_BREAK_EVENT, and without this the break is a KILL rather than the
     # KeyboardInterrupt `_async_main`'s `finally` needs to flush the store.
@@ -2111,9 +2312,11 @@ def run_console(args: argparse.Namespace) -> int:
     start_args.project = selection.project
     start_args.read_from = list(selection.read_from)
     # The unfiled bucket has no `context/`, so a coached run against it would
-    # fail loudly on the missing brief the moment a key is present. Derived
-    # from the SAME predicate the overlay's controller uses, so the two
-    # pickers cannot disagree about what an unfiled recording is.
+    # fail loudly on the missing brief the moment a key is present. The same
+    # `is_unfiled` predicate the overlay uses, so the two pickers agree on what
+    # an unfiled recording IS. What they do with it now differs on purpose
+    # (2026-11-27): the overlay starts a general coach (`--general-coach`) so
+    # it can be switched on live; the console keeps recording-only.
     start_args.no_coach = project_meta.is_unfiled(selection.project)
     return run_start(start_args)
 
@@ -3059,6 +3262,8 @@ def _print_forget_plan(plan: "forget_mod.Plan") -> None:
               "session id (an id, no words); it records when a rule was written and is not rewritten")
     for line in plan.elsewhere:
         print(f"  elsewhere: {line}")
+    for log_file in plan.log_files:
+        print(f"  overlay log: {log_file}")
 
 
 def run_forget(args: argparse.Namespace) -> int:
@@ -3080,7 +3285,8 @@ def run_forget(args: argparse.Namespace) -> int:
         node = forget_mod.Node(paths.path, cfg.sessions_root, cfg.context_dir,
                                paths.node_dir / projects_mod.KNOWLEDGE_DIR_NAME)
         others = (root,) + tuple(n for n in forget_mod.all_nodes() if n.label != paths.path)
-    plan = forget_mod.plan(session_id, node, other_nodes=others)
+    plan = forget_mod.plan(session_id, node, other_nodes=others,
+                           logs_dir=Path(__file__).resolve().parents[1] / "logs")
     if not plan.found_anything:
         print(f"Nothing found for session {session_id} at {node.label or 'the root'}.")
         _print_forget_plan(plan)
@@ -3121,6 +3327,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "start":
+            # Native crashes (a PyAudio access violation) print a stack to
+            # stderr, which the overlay relays into its crash log.
+            try:
+                faulthandler.enable()
+            except (AttributeError, ValueError, OSError):
+                # stderr with no real file behind it (a test capture, a
+                # redirected stream): there is nowhere to dump to, and that
+                # must never stop an interview starting.
+                pass
             return run_start(args)
         if args.command == "render":
             return run_render(args)
@@ -3151,7 +3366,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "missed":
             return missed_cli.run(args, _apply_project)
         if args.command == "setup":
-            return setup_cli.run(args)
+            return setup_cli.run(args, make_shortcuts=lambda: shortcut_mod.ensure_shortcuts(
+                shortcut_mod.REPO_ROOT, startup=False, folders=shortcut_mod.known_folders()))
+        if args.command == "shortcut":
+            return shortcut_mod.run_shortcut(args)
         if args.command == "demo":
             return demo_cli.run(args, open_hub=lambda project: run_hub(
                 argparse.Namespace(project=project, session=None)))
@@ -3179,7 +3397,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             # Imported HERE, not at module scope: `app/main.py` is imported by
             # every command and by the test suite, and tkinter must not be a
             # module-scope import on a machine or CI runner with no display.
-            return run_overlay()
+            overlay_argv = [flag for flag, on in (("--hidden", args.hidden),
+                                                   ("--show-running", args.show_running)) if on]
+            return run_overlay(overlay_argv)
     except projects_mod.ProjectPathError as exc:
         # Caught at the dispatch boundary rather than in each `run_*`, so
         # there is exactly one place a rejected project path is turned into

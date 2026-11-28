@@ -33,7 +33,7 @@ critic-reader and the interviewer both sit in front of (T-04-22).
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from typing import AbstractSet, Mapping, Sequence
 
 from app.coach.context import FACT_ID_PREFIX, ContextItem, SurveyItem
 
@@ -477,7 +477,12 @@ def static_block(
     return "\n\n".join(parts)
 
 
-def survey_block(survey: Sequence[SurveyItem], asked: Mapping[str, "object"]) -> str:
+def survey_block(
+    survey: Sequence[SurveyItem], asked: Mapping[str, "object"],
+    skipped: "AbstractSet[str]" = frozenset(),
+    *,
+    general: bool = True,
+) -> str:
     """Every survey item, both asked and unasked (D3/D4) -- passing only
     unasked items would make the fill_gap move structurally impossible and
     would silently collapse D-02's four moves (06-02-PLAN.md §G1) into
@@ -485,7 +490,20 @@ def survey_block(survey: Sequence[SurveyItem], asked: Mapping[str, "object"]) ->
     the sequence number and time of the interviewer segment that asked them
     (`asked[item.id]` -- an object exposing `.seq`/`.audio_end_s`, see
     `app.coach.generate.AskedAt`), so the model can find the exact moment in
-    the transcript below without re-deriving it."""
+    the transcript below without re-deriving it.
+
+    `skipped` (2026-11-25): questions the interviewer moved past live because
+    the answer had already come up. A skipped, not-asked item is marked so the
+    model stops advancing to it; asked wins when an item is both. With nothing
+    skipped the block is byte-identical to before, so the cache is unaffected.
+
+    An EMPTY survey (a general coach, 2026-11-27) says so in words instead of
+    a heading with nothing under it, which read as "the plan is empty, so
+    nothing is on-topic". `general=False` (an empty survey in a project that
+    HAS hypotheses, 2026-11-28) keeps the old bare heading: that run is not
+    general, and the no-survey text would tell it to ignore its hypotheses."""
+    if not survey and general:
+        return NO_SURVEY_TEXT
     lines = ["Survey (the interviewer's own plan for this call, in order):"]
     for item in survey:
         info = asked.get(item.id)
@@ -494,10 +512,24 @@ def survey_block(survey: Sequence[SurveyItem], asked: Mapping[str, "object"]) ->
                 f"- id={item.id!r} [ASKED -- interviewer segment seq={info.seq}, "
                 f"audio_end_s={info.audio_end_s:.2f}]: {item.text}"
             )
+        elif item.id in skipped:
+            lines.append(f"- id={item.id!r} {SURVEY_SKIPPED_MARK}: {item.text}")
         else:
             lines.append(f"- id={item.id!r} [UNASKED]: {item.text}")
     return "\n".join(lines)
 
+
+NO_SURVEY_TEXT = (
+    "Survey: none. This is a general interview with no written plan, brief or "
+    "hypotheses: there is no advance or fill_gap to make. Coach the interviewer "
+    "on what the interviewee is saying now -- deepen into their concrete past "
+    "behaviour, or no_question when nothing useful is left to ask. Where the "
+    "rules above allow deepen only toward a survey question or a hypothesis, read "
+    "that here as: toward the subject the interviewee came to talk about, never "
+    "small talk or an aside."
+)
+
+SURVEY_SKIPPED_MARK = "[SKIPPED -- the interviewer marked it answered already; do not advance to it]"
 
 _TRANSCRIPT_HEADER = "Transcript so far (both speakers, in order):"
 
@@ -705,7 +737,20 @@ def language_instruction(detected_language: str) -> str:
     )
 
 
-def decision_instruction(*, tool_name: str) -> str:
+def decision_instruction(*, tool_name: str, has_plan: bool = True) -> str:
+    if not has_plan:
+        # A GENERAL coach (2026-11-28): no survey and no hypotheses, so only two
+        # moves exist. The topic guard is here in words, because the critic's
+        # off-topic flag has no plan to judge against and is switched off.
+        return (
+            "Decide: deepen on what the interviewee just said, in concrete, "
+            "past-behaviour terms, staying on the subject they came here to talk "
+            "about -- never small talk or an aside such as their commute or another "
+            "product -- or no_question when nothing useful is left to ask. There is "
+            "no survey and there are no hypotheses in this interview, so advance, "
+            f"fill_gap and test_hypothesis do not apply. Call {tool_name} with your "
+            "candidates."
+        )
     return (
         "Decide: advance to the next unasked survey question, deepen on "
         "what the interviewee just said where doing so would inform the "
@@ -1173,6 +1218,10 @@ def critique_instruction(
     )
     parts.append(_CONFIRMATION_ONLY_INSTRUCTION)
     parts.append(_GENERIC_INSTRUCTION)
+    # Kept for a GENERAL coach too (2026-11-27): gate 24 requires every flag
+    # the schema demands to be defined here, and this cached block stays
+    # byte-identical. What a general coach needs instead -- "there is no plan,
+    # so is_off_topic is always false" -- rides in `critique_user_block`.
     parts.append(_OFF_TOPIC_INSTRUCTION)
     # Last, and deliberately AFTER the instruction it calibrates: the examples
     # are the longest single span here, and the model should read what it is
@@ -1199,8 +1248,15 @@ def candidates_block(candidates: Sequence["object"]) -> str:
     return "\n".join(lines)
 
 
+NO_PLAN_CRITIQUE_NOTE = (
+    "This is a GENERAL interview: there is no survey and no hypotheses, so no "
+    "candidate can be off-topic. Set is_off_topic false for every candidate, and "
+    "judge each by the other rules alone."
+)
+
+
 def critique_user_block(
-    candidates: Sequence["object"], *, trigger_text: str
+    candidates: Sequence["object"], *, trigger_text: str, has_plan: bool = True
 ) -> str:
     """The critique stage's whole USER message: what the interviewee just
     said, then the candidates to classify against it.
@@ -1229,7 +1285,12 @@ def critique_user_block(
         "nothing else):",
         trigger_text.strip() or "(nothing -- no utterance was supplied)",
     ])
-    return "\n\n".join([trigger_block, candidates_block(candidates)])
+    parts = [trigger_block, candidates_block(candidates)]
+    if not has_plan:
+        # A general coach (2026-11-27). Here, not in the cached system block:
+        # that one stays byte-identical, and this note is per-call anyway.
+        parts.insert(0, NO_PLAN_CRITIQUE_NOTE)
+    return "\n\n".join(parts)
 
 
 # --- 05-01-PLAN.md §K6/§K7: extraction blocks -----------------------------------------

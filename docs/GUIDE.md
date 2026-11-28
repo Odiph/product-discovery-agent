@@ -33,7 +33,8 @@ one prompt and a checklist.
    opens a local page for the brief, survey and hypotheses. The coach judges
    every question against them.
 4. Check both audio sides carry sound: `.venv\Scripts\python.exe -m app precheck`.
-5. Record: double-click `start-overlay.bat`, or run
+5. Record: double-click `start-overlay.bat` (or the **Product Discovery Agent**
+   desktop icon), or run
    `.venv\Scripts\python.exe -m app start`. Stop with Ctrl+C.
 6. Afterwards: `render` for a readable transcript, `extract` to pull claims
    into the corpus, and `hub` to review the opportunity tree and where each
@@ -221,6 +222,76 @@ Need to run `start` with no browser and no server at all (e.g. the
 single-side trap tests, or debugging capture in isolation)? Add `--no-serve`.
 Serving is not a separate mode you opt into — it's what `start` does by
 default; `--no-serve` is the one flag that opts back out.
+
+### Opening the overlay: desktop icon, Start menu and tray
+
+`setup` adds a **Product Discovery Agent** icon to the Desktop and the Start
+menu on Windows (`setup --no-shortcuts` skips it). Make or remove them any time:
+
+- `python -m app shortcut`: Desktop and Start-menu icons
+- `python -m app shortcut --startup`: also open it, hidden in the tray, when you log on
+- `python -m app shortcut --remove`: delete them
+
+The overlay lives in the Windows tray until you quit it:
+
+| You do | What happens |
+|---|---|
+| Click the icon, or the tray icon | The overlay comes forward at the project list. If it is already open, it comes forward; a second one never opens |
+| Escape (while not recording) | Hides it to the tray. A live recording is never hidden |
+| Tray menu **Quit** | Quits. During a recording it first asks "Stop the recording and quit?" on the overlay, and keeps recording until you answer; Escape answers no |
+| Ctrl+Q | Quits when not recording. During a recording it only reminds you how to stop |
+| Ctrl+Escape | Stops a live recording cleanly and quits, without asking. Windows may take this key for the Start menu; the tray's Quit always works |
+
+Only one interview can record at a time in your Windows logon, however it was
+started: a second `start` refuses with "another interview is already
+recording" before it opens a device (two at once crash both).
+
+**When a recording ends on its own,** the overlay shows the interview's last
+`ERROR:` line and the name of its log, for example
+`ERROR: ... -- log: overlay-20261126T090507.log`. The tray click keeps that
+message on screen until you start the next recording.
+
+**Logs.** Every overlay run writes `logs/overlay-<date>T<time>.log` in the
+repository folder: everything the overlay's console shows, including the
+interview's own lines and the stack of any crash. The 20 newest are kept.
+They hold no interview text. Before a line is written, the live-view link's
+access token is removed, your home folder is shortened to `~`, and an error's
+message is left out (only its type is kept), since a message can quote what was
+said. They still record when you recorded, the project name and your audio
+devices, so read one before attaching it to a bug report. They are
+git-ignored, never part of `export`, and `forget <session>` deletes the logs
+that name that session.
+
+**A bad fact from a past interview never stops a call.** When `facts.json`
+has an item that fails validation (for example after a rule changed), the
+interview skips it, prints one `WARNING: skipped N fact(s)` line, and records a
+`facts-skipped` event with the skipped ids. After the call, fix or delete those items in `facts.json` by hand (the warning names
+their ids): `extract` and `hub` read the file strictly and refuse it until you do.
+
+### Controls on the overlay during the call
+
+Every one of these is a plain click and can be undone. Each is written into the
+transcript with its time, so nothing is lost after the call.
+
+| Control | Where | What it does | What the reports show afterwards |
+|---|---|---|---|
+| **skip ›** | next-question panel | Moves past the question on screen because the answer already came up. Each click skips one more. **undo** appears for 8 seconds after each skip | "Skipped by you", in its own column. Never counted as asked, and prep does not list it as "never reached". If you later ask it anyway, it counts once, as asked |
+| **hide** | coach header | Clears the current card. The next suggestion shows as usual | "coach card hidden by you" on the timeline |
+| **mute / unmute** | coach header | No cards while muted. The coach keeps running and every suggestion is still written, marked not shown | "Withheld while the coach was muted or off", never counted as dropped by the critic, and outside the uptake number |
+| **off / turn on** | coach header | Nothing you or they say goes to the AI model until you turn it back on: no suggestions, and the script panel pauses (questions you ask meanwhile are not ticked off live). Transcription keeps running, and is still billed by the transcription service | "coach off by you" and "coach back on (N turns not coached)" on the timeline. The session counts as only partly tracked: prep and the hub never call a question "never asked" from it, and `coverage --yes` (a model call) reads what you asked from the transcript |
+
+The overlay shows the state the interview actually reached, not just the
+button you clicked.
+
+**Every recording has the switch, unfiled ones too.** An unfiled recording gets
+a **general** coach: interviewing advice with no brief, survey or past facts
+behind it, tagged "general" on the coach header, and no next-question panel
+(there is no survey). Each recording starts the way you last left the coach
+for that kind: unfiled recordings start **off** until you first turn one on
+(off costs nothing), projects start **on**. The overlay remembers this in
+`.overlay-settings.json` at the repo root; delete it to go back to those
+defaults. From a terminal, `start --general-coach` and
+`start --coach-start off|muted|on` do the same.
 
 **Pre-flight rules — not fixable in code, read them every time:**
 
@@ -1074,6 +1145,10 @@ variable for a single run. Put `SONIOX_API_KEY` (and, if used,
 
 ## Troubleshooting
 
+**The overlay said a recording ended on its own:** open the log it names, in
+`logs/` in the repository folder. The interview's `ERROR:` line, and any crash
+stack, are in it.
+
 **Extraction failures aren't in the table below** — they're printed
 CLI-side, not written as session events, and are covered in full under
 "Extracting facts" above: a non-zero exit, an `unresolved-citation`
@@ -1113,6 +1188,7 @@ condition — it is three, and only one of them is a problem:
 | A calm banner reading **"Suggestions unavailable — transcript continues"** | The coach's reasoning layer failed a SUSTAINED run of cycles | The transcript is unaffected. Check your network and `ANTHROPIC_API_KEY`; this is never the "Transcription stopped on the laptop" banner, which is a different, more urgent condition |
 | The region is quiet, **no banner at all**, everything else looks healthy | The coach had nothing worth suggesting this cycle | Nothing to do — this is a normal state, not a fault |
 | **One suggestion, no alternatives underneath it** | Normal, complete state — never a partial or half-loaded render | Nothing to do |
+| The overlay reads **"coach muted -- still running, suggestions saved"** or **"coach off -- nothing sent to the AI"** | You muted it or turned it off from the coach header | Click **unmute** or **turn on** in the same place |
 | **The coach never suggests a hypothesis-testing question** | Two ordinary causes, both normal: (1) no hypotheses were authored for this interview — check `context/hypotheses.json` on the authoring page; (2) hypotheses exist, but nothing extracted yet is relevant enough to test one — check the post-call document's dropped candidates for whether `test_hypothesis` candidates were proposed and dropped, or never proposed at all | Author at least one hypothesis before the call if you want this move available; after the call, read the coaching summary's drop breakdown before assuming something is broken |
 
 If you cannot immediately tell which of these three you are looking at,

@@ -44,9 +44,35 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from app.control import COMMAND_MIC_OFF, COMMAND_MIC_ON, parse_microphone_state
+from app.control import COMMAND_MIC_OFF, COMMAND_MIC_ON, parse_coach_state, parse_microphone_state
 
 logger = logging.getLogger(__name__)
+
+# What the crash log may keep of a line the interview printed (2026-11-28,
+# security review). The log is what people attach to bug reports, so:
+# the live-view link's access token goes, the home folder (it carries the
+# Windows user name) becomes "~", and an exception's MESSAGE goes -- it can
+# quote its input, which may be something a customer said. Its type stays.
+_HOME = os.path.expanduser("~")
+_JOIN_TOKEN = re.compile(r"/s/[A-Za-z0-9_\-]+")
+_EXCEPTION_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Failure|Warning)):\s.+$")
+# Any Windows profile folder, in any case, with either slash, including the
+# 8.3 short form TEMP paths use (C:\Users\NAME~1): the user name is the leak.
+_PROFILE_DIR = re.compile(r"[A-Za-z]:[\\/]users[\\/][^\\/\r\n]+", re.IGNORECASE)
+# A validation error's continuation line quotes the rejected input.
+_INPUT_VALUE = re.compile(r"input_value=('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^,\]\s]+)")
+
+
+def scrub_for_log(line: str) -> str:
+    text = _JOIN_TOKEN.sub("/s/<token>", line)
+    if _HOME and len(_HOME) > 3:
+        text = text.replace(_HOME, "~")
+    text = _PROFILE_DIR.sub("~", text)
+    text = _INPUT_VALUE.sub("input_value=<left out of the log>", text)
+    match = _EXCEPTION_LINE.match(text.strip())
+    if match:
+        return f"{match.group(1)}: <message left out of the log>"
+    return text
 
 # The child prints `Join URL: http://127.0.0.1:<port>/s/<token>`. Only the
 # token is taken from it: the overlay builds its own loopback URL.
@@ -95,7 +121,7 @@ def _exit_message(code: int) -> str:
     transcript's tail is whatever was mid-write -- the operator has to know
     that about THIS recording, because nothing downstream will tell them."""
     if code == 0:
-        return "closed"
+        return CLEAN_EXIT_MESSAGE
     if code == STATUS_CONTROL_C_EXIT:
         return "the interview was cut short before it flushed -- check the transcript's tail"
     return f"the interview exited with code {code} before it flushed -- check the transcript's tail"
@@ -112,6 +138,12 @@ def parse_join_token(line: str) -> "Optional[str]":
     match = _JOIN_URL_PATTERN.search(line)
     return match.group(1) if match else None
 
+
+ERROR_LINE_MAX = 200
+CLEAN_EXIT_MESSAGE = "closed"
+"""What a cleanly stopped interview reports. Shown on the idle overlay, but not
+an error: the tray still opens straight at the project list after it."""
+EXITED_ON_ITS_OWN = "the interview ended on its own"
 
 class InterviewSession:
     """One `python -m app start` child, its stdout reader, and its WebSocket
@@ -130,16 +162,26 @@ class InterviewSession:
         read_from: "tuple[str, ...]" = (),
         coached: bool = True,
         loopback_only: bool = False,
+        general_coach: bool = False,
+        coach_start: str = "on",
         python_executable: str = sys.executable,
         repo_root: "Optional[Path]" = None,
         port: int = 8765,
         spawn: "Optional[Any]" = None,
         connect: "Optional[Any]" = None,
+        log_name: "Optional[str]" = None,
     ) -> None:
         self.project = project
+        # The overlay's crash-log file name, shown when the interview exits on
+        # its own; `None` when no log could be written. The live caller
+        # always passes it (test_overlay_exit_reason).
+        self._log_name = log_name
+        self._last_error_line: "Optional[str]" = None
         self.read_from = tuple(read_from)
         self.coached = coached
         self.loopback_only = loopback_only
+        self.general_coach = general_coach
+        self.coach_start = coach_start
         self._events = events
         self._python = python_executable
         self._repo_root = repo_root or Path(__file__).resolve().parents[2]
@@ -175,7 +217,10 @@ class InterviewSession:
         track was the podcast. For a one-sided recording the microphone has
         nothing to contribute and everything to pollute, and not opening it is
         the only defence that cannot be got wrong."""
-        argv = [self._python, "-u", "-m", "app", "start", "--project", self.project]
+        argv = [self._python, "-u", "-m", "app", "start", "--project", self.project,
+                # If this overlay dies, its end of the child's stdin closes and
+                # the interview closes itself cleanly (2026-11-28).
+                "--stop-when-overlay-exits"]
         if self.loopback_only:
             argv += ["--only", "interviewee"]
         for source in self.read_from:
@@ -186,6 +231,12 @@ class InterviewSession:
             # brief or survey cannot load, and that rule is worth more than the
             # convenience of reaching this state by accident.
             argv.append("--no-coach")
+        elif self.general_coach:
+            # An unfiled recording (2026-11-27): a coach with no grounding, so it
+            # can be switched on live. Explicit, like `--no-coach` above.
+            argv.append("--general-coach")
+        if self.coached and self.coach_start != "on":
+            argv += ["--coach-start", self.coach_start]
         return argv
 
     def _spawn_child(self, argv: "list[str]") -> Any:
@@ -235,6 +286,25 @@ class InterviewSession:
         stream = getattr(self._process, "stdout", None)
         if stream is None:
             return
+        self._drain_stdout(stream)
+        # The stream closed, so the child is finishing. `exited` is emitted
+        # here rather than from a waiter thread because this is the moment the
+        # overlay can be sure there is no more output to show.
+        if not self._stopping.is_set():
+            self._events.put(SessionEvent(kind="exited", message=self._exit_message()))
+
+    def _exit_message(self) -> str:
+        """The interview's last `ERROR:` line (it says why: a refused file, a
+        device that would not open), cut to `ERROR_LINE_MAX`, plus the log's
+        name. 2026-11-25 the overlay could only say it ended."""
+        reason = (self._last_error_line or EXITED_ON_ITS_OWN)[:ERROR_LINE_MAX]
+        if self._log_name is None:
+            return reason
+        return f"{reason} -- log: {self._log_name}"
+
+    def _drain_stdout(self, stream: Any) -> None:
+        """Reads every line until the stream closes: state reports become
+        events, everything else is logged and searched for the join token."""
         for raw_line in stream:
             line = raw_line.rstrip()
             reported = parse_microphone_state(line)
@@ -249,17 +319,20 @@ class InterviewSession:
                     SessionEvent(kind="microphone", payload={"enabled": reported})
                 )
                 continue
-            logger.info("interview: %s", line)
+            # The coach mode the interview actually reached, for the same
+            # reason as the microphone state above.
+            coach_mode = parse_coach_state(line)
+            if coach_mode is not None:
+                self._events.put(SessionEvent(kind="coach", payload={"mode": coach_mode}))
+                continue
+            logger.info("interview: %s", scrub_for_log(line))
+            if line.startswith("ERROR:"):
+                self._last_error_line = line
             if self._token is None:
                 token = parse_join_token(line)
                 if token is not None:
                     self._token = token
                     self._token_found.set()
-        # The stream closed, so the child is finishing. `exited` is emitted
-        # here rather than from a waiter thread because this is the moment the
-        # overlay can be sure there is no more output to show.
-        if not self._stopping.is_set():
-            self._events.put(SessionEvent(kind="exited", message="the interview ended on its own"))
 
     def _await_token_then_connect(self) -> None:
         if not self._token_found.wait(timeout=TOKEN_WAIT_TIMEOUT_S):
@@ -316,14 +389,21 @@ class InterviewSession:
         if process is None or process.stdin is None:
             logger.warning("no interview to send the microphone command to")
             return
-        command = COMMAND_MIC_ON if enabled else COMMAND_MIC_OFF
+        self.send_command(COMMAND_MIC_ON if enabled else COMMAND_MIC_OFF)
+
+    def send_command(self, line: str) -> None:
+        """Writes one control line (`app/control.py`) to the running interview.
+        Same rule as `set_microphone`: failures are logged and swallowed, never
+        raised into the UI thread."""
+        process = self._process
+        if process is None or process.stdin is None:
+            logger.warning("no interview to send the command to")
+            return
         try:
-            process.stdin.write(command + "\n")
+            process.stdin.write(line + "\n")
             process.stdin.flush()
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "sending the microphone command failed error_type=%s", type(exc).__name__
-            )
+            logger.warning("sending a control command failed error_type=%s", type(exc).__name__)
 
     def stop(self) -> None:
         """Ctrl+C, then wait, then kill. See the module docstring for why the
@@ -361,6 +441,10 @@ class InterviewSession:
         logger.warning("the interview did not close within %.0fs -- killing it", GRACEFUL_STOP_TIMEOUT_S)
         try:
             process.kill()
+            # Gone before the overlay hears so: a new interview started at
+            # once must not find the old one still holding the one-interview
+            # mutex.
+            process.wait(timeout=5)
         except Exception:  # noqa: BLE001
             pass
         self._events.put(

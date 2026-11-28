@@ -274,7 +274,10 @@ def assemble_critique_request(
             {
                 "role": "user",
                 "content": prompts.critique_user_block(
-                    candidates, trigger_text=trigger_text
+                    candidates, trigger_text=trigger_text,
+                    # A general coach (no survey, no hypotheses) is told the
+                    # off-topic flag has no subject; enforce_off_topic agrees.
+                    has_plan=bool(survey or hypotheses),
                 ),
             }
         ],
@@ -413,6 +416,7 @@ def run_critique(
             candidates,
         ),
         candidates,
+        has_plan=bool(survey or hypotheses),
     )
 
 
@@ -659,7 +663,7 @@ def exempt_declines_from_generic(
 
 
 def enforce_off_topic(
-    judgments: "list[Judgment]", candidates: Sequence[Candidate]
+    judgments: "list[Judgment]", candidates: Sequence[Candidate], *, has_plan: bool = True
 ) -> "list[Judgment]":
     """The seventh flag's two deterministic halves (2026-08-19). Unlike the two
     exemptions above, this one can TIGHTEN -- and both halves are needed.
@@ -707,7 +711,10 @@ def enforce_off_topic(
             adjusted.append(judgment)
             continue
         move = move_by_index.get(judgment.index)
-        if move not in _MOVES_THAT_CAN_WANDER:
+        # `has_plan=False` is a GENERAL coach (2026-11-27): no survey and no
+        # hypotheses, so there is nothing to be off-topic FROM. The flag is
+        # cleared like any flag with no subject, and never bands a violation.
+        if not has_plan or move not in _MOVES_THAT_CAN_WANDER:
             adjusted.append(
                 replace(
                     judgment,

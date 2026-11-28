@@ -14,9 +14,14 @@ import tkinter as tk
 from typing import Any, Callable, Optional, Sequence
 
 from app.overlay.model import (
+    COACH_GENERAL_OFF_HINT,
+    COACH_GENERAL_TAG,
     HINT_VISIBLE_MS,
     MIC_OFF_HINT,
     MIC_ON_HINT,
+    QUIT_CONFIRM_NO,
+    QUIT_CONFIRM_TEXT,
+    QUIT_CONFIRM_YES,
     QUIT_WHILE_RECORDING_HINT_TEXT,
     RECORD_HINT_TEXT,
     STOP_HINT_TEXT,
@@ -95,13 +100,30 @@ class OverlayWindow:
         on_project_chosen: "Callable[..., None]",
         on_stop_pressed: "Callable[[], None]",
         on_mic_toggled: "Callable[[], None]" = lambda: None,
+        on_coach_mode: "Callable[[str], None]" = lambda _mode: None,
+        on_coach_hide: "Callable[[], None]" = lambda: None,
+        on_skip: "Callable[[], None]" = lambda: None,
+        on_undo_skip: "Callable[[], None]" = lambda: None,
         on_quit: "Callable[[], None]",
+        on_hide: "Optional[Callable[[], None]]" = None,
+        on_quit_confirmed: "Callable[[], None]" = lambda: None,
+        on_quit_cancelled: "Callable[[], None]" = lambda: None,
         root: "Optional[Any]" = None,
     ) -> None:
+        self._on_quit_confirmed = on_quit_confirmed
+        self._on_quit_cancelled = on_quit_cancelled
+        # Wired by the tray build (app/overlay/__main__.py): a bare Escape
+        # then HIDES to the tray instead of quitting. Left out (the README
+        # capture tool), Escape still closes the overlay as before.
+        self._on_hide = on_hide
         self._on_record_pressed = on_record_pressed
         self._on_project_chosen = on_project_chosen
         self._on_stop_pressed = on_stop_pressed
         self._on_mic_toggled = on_mic_toggled
+        self._on_coach_mode = on_coach_mode
+        self._on_coach_hide = on_coach_hide
+        self._on_skip = on_skip
+        self._on_undo_skip = on_undo_skip
         self._on_quit = on_quit
 
         self.root = root if root is not None else tk.Tk()
@@ -155,10 +177,30 @@ class OverlayWindow:
         # be tested without a display.
         self.root.bind("<Escape>", self._escape_pressed)
         self.root.bind("<Control-Escape>", lambda _event: self._on_quit())
+        # Ctrl+Escape is also the Windows Start-menu hotkey and may never
+        # reach this window; Ctrl+Q always does.
+        self.root.bind("<Control-q>", self._ctrl_q_pressed)
 
-    def _escape_pressed(self, _event: Any = None) -> None:
+    def _ctrl_q_pressed(self, _event: Any = None) -> None:
+        """Quits, but never mid-interview: Ctrl+Q is a reflex keystroke aimed at
+        whatever app has focus, and the tray brings this window to the front.
+        During a recording it says how to stop instead (Ctrl+Escape, or the
+        tray's Quit, both deliberate)."""
         if quit_is_allowed(self._state.phase):
             self._on_quit()
+            return
+        self._show_hint(QUIT_WHILE_RECORDING_HINT_TEXT)
+
+    def _escape_pressed(self, _event: Any = None) -> None:
+        if self._state.quit_confirming:
+            # Escape answers "no": the safe answer, on the reflex key.
+            self._on_quit_cancelled()
+            return
+        if quit_is_allowed(self._state.phase):
+            if self._on_hide is not None:
+                self._on_hide()
+            else:
+                self._on_quit()
             return
         self._show_hint(QUIT_WHILE_RECORDING_HINT_TEXT)
 
@@ -204,6 +246,17 @@ class OverlayWindow:
         dx, dy = event.x_root - start_x, event.y_root - start_y
         self.root.geometry(f"+{self.root.winfo_x() + dx}+{self.root.winfo_y() + dy}")
         self._drag_origin = (event.x_root, event.y_root)
+
+    def show(self) -> None:
+        """Back from the tray, in front of everything, with focus."""
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.focus_force()
+
+    def hide(self) -> None:
+        """Into the tray: the window goes, the process and the tray icon stay."""
+        self.root.withdraw()
 
     def place_top_right(self, *, margin: int = 24) -> None:
         """Default position. Top-right because the call window's own controls
@@ -325,7 +378,8 @@ class OverlayWindow:
         # sit beside the Ctrl-guarded record control, and the whole point of
         # that guard is that a stray click near this window costs nothing.
         self._label(
-            self._body, f"hold Ctrl and click{IDLE_GESTURE_SEPARATOR}Esc to close",
+            self._body,
+            f"hold Ctrl and click{IDLE_GESTURE_SEPARATOR}Esc to {'hide' if self._on_hide else 'close'}",
             font=self._f(FONT_LABEL), fg=FG_DIM,
         ).pack(fill="x", padx=PAD, pady=(0, PAD if not state.error else 6))
 
@@ -401,7 +455,7 @@ class OverlayWindow:
         )
         if not self._projects:
             self._label(
-                self._body, "No projects yet -- run `python -m app author --project <name>`",
+                self._body, "No projects yet -- run `.venv\\Scripts\\python -m app author --project <name>`",
                 font=self._f(FONT_LABEL), fg=FG_DIM, wraplength=self._px(RECORDING_WIDTH),
             ).pack(fill="x", padx=PAD, pady=(0, PAD))
         for path in self._projects:
@@ -452,8 +506,45 @@ class OverlayWindow:
             font=self._f(FONT_LABEL), fg=FG_DIM,
         ).pack(fill="x", pady=(2, 0))
 
+    def _link(self, parent, text: str, action: "Callable[[], None]", *, bg) -> Any:
+        """A small text control: a plain click, no Ctrl guard, because every
+        coach and skip action can be undone. Returns "break" so the click never
+        also starts a window drag (the size control's reason)."""
+        label = self._label(parent, text, font=self._f(FONT_LABEL), fg=FG_DIM, bg=bg, cursor="hand2")
+
+        def _clicked(_event=None):
+            action()
+            return "break"
+
+        label.bind("<Button-1>", _clicked)
+        return label
+
+    def _draw_coach_controls(self, parent, state: OverlayState, *, bg) -> None:
+        """Right to left on the COACH header: what can be done FROM this mode."""
+        if state.coach_mode == "off":
+            links = [("turn on", lambda: self._on_coach_mode("on"))]
+        elif state.coach_mode == "muted":
+            links = [("unmute", lambda: self._on_coach_mode("on")), ("off", lambda: self._on_coach_mode("off"))]
+        else:
+            links = [("mute", lambda: self._on_coach_mode("muted")), ("off", lambda: self._on_coach_mode("off"))]
+            if state.has_coach_line:
+                links.insert(0, ("hide", self._on_coach_hide))
+        for text, action in reversed(links):
+            self._link(parent, text, action, bg=bg).pack(side="right", padx=(8, 0))
+
     def _on_quit_picking(self) -> None:
         self._on_project_chosen("")
+
+    def _draw_quit_confirm(self) -> None:
+        """Right under the REC row, where the eye already is. Plain clicks:
+        the question itself is the guard, and the recording runs on until
+        it is answered."""
+        row = tk.Frame(self._body, bg=BG_PANEL)
+        row.pack(fill="x", padx=PAD, pady=(0, 8))
+        self._label(row, QUIT_CONFIRM_TEXT, font=self._f(FONT_LABEL), fg=ACCENT, bg=BG_PANEL).pack(
+            side="left", padx=8, pady=6)
+        self._link(row, QUIT_CONFIRM_NO, self._on_quit_cancelled, bg=BG_PANEL).pack(side="right", padx=(8, 8))
+        self._link(row, QUIT_CONFIRM_YES, self._on_quit_confirmed, bg=BG_PANEL).pack(side="right")
 
     def _draw_recording(self, state: OverlayState) -> None:
         header = tk.Frame(self._body, bg=BG)
@@ -489,6 +580,9 @@ class OverlayWindow:
             # cannot be resumed -- `stop()` closes the session.
             self._arm(stop, self._on_stop_pressed, STOP_HINT_TEXT)
 
+        if state.quit_confirming and not stopping:
+            self._draw_quit_confirm()
+
         # Drawn BEFORE the coaching regions and outside their guard: what the
         # capture is doing outranks what to ask next, and an unfiled recording
         # draws no coaching regions at all -- the run with nothing else moving
@@ -508,35 +602,62 @@ class OverlayWindow:
         # started. Drawn only under `state.shows_coaching`, whose rule lives
         # in model.py because this file cannot be tested headless.
         if state.shows_coaching:
-            question = tk.Frame(self._body, bg=BG_PANEL)
-            question.pack(fill="x", padx=PAD, pady=(0, 6))
-            head = tk.Frame(question, bg=BG_PANEL)
-            head.pack(fill="x", padx=8, pady=(6, 0))
-            self._label(head, "NEXT QUESTION", font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL).pack(side="left")
-            self._label(
-                head, state.progress_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL
-            ).pack(side="right")
-            self._label(
-                question, state.question_line, font=self._f(FONT_QUESTION), fg=FG, bg=BG_PANEL,
-                wraplength=self._px(WRAP_PX),
-            ).pack(fill="x", padx=8, pady=(2, 8))
+            # A general coach (unfiled) has no survey, so no NEXT QUESTION
+            # region: a resting "loading the survey" there would promise one.
+            if state.shows_question_panel:
+                question = tk.Frame(self._body, bg=BG_PANEL)
+                question.pack(fill="x", padx=PAD, pady=(0, 6))
+                head = tk.Frame(question, bg=BG_PANEL)
+                head.pack(fill="x", padx=8, pady=(6, 0))
+                self._label(head, "NEXT QUESTION", font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL).pack(side="left")
+                # Packed right to left: undo (while it lasts), skip, then the count.
+                if state.shows_undo:
+                    self._link(head, "undo", self._on_undo_skip, bg=BG_PANEL).pack(side="right", padx=(8, 0))
+                if state.can_skip:
+                    self._link(head, "skip \u203a", self._on_skip, bg=BG_PANEL).pack(side="right", padx=(8, 0))
+                self._label(
+                    head, state.progress_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL
+                ).pack(side="right")
+                self._label(
+                    question, state.question_line, font=self._f(FONT_QUESTION), fg=FG, bg=BG_PANEL,
+                    wraplength=self._px(WRAP_PX),
+                ).pack(fill="x", padx=8, pady=(2, 8))
 
             # The coach region only exists when the coach has said something.
             # An always-present empty box trains the eye to skip the place the
             # suggestion will appear.
-            if state.has_coach_line:
-                coach = tk.Frame(self._body, bg=BG_PANEL)
-                coach.pack(fill="x", padx=PAD, pady=(0, PAD))
+            #
+            # The COACH header itself is now always drawn (2026-11-25): it
+            # carries the hide / mute / off controls, and a muted or switched-
+            # off coach must stay reachable to turn back on. The empty-box rule
+            # still holds for the CARD: with no suggestion, only the dim line
+            # (listening, muted or off) sits under the header.
+            coach = tk.Frame(self._body, bg=BG_PANEL if state.has_coach_line else BG)
+            coach.pack(fill="x", padx=PAD, pady=(0, PAD))
+            coach_bg = BG_PANEL if state.has_coach_line else BG
+            coach_head = tk.Frame(coach, bg=coach_bg)
+            coach_head.pack(fill="x", padx=8 if state.has_coach_line else 0, pady=(6, 0))
+            self._label(
+                coach_head, "COACH", font=self._f(FONT_LABEL), fg=ACCENT_COACH, bg=coach_bg,
+            ).pack(side="left")
+            if state.coach_general:
                 self._label(
-                    coach, "COACH", font=self._f(FONT_LABEL), fg=ACCENT_COACH, bg=BG_PANEL,
-                ).pack(fill="x", padx=8, pady=(6, 0))
+                    coach_head, COACH_GENERAL_TAG, font=self._f(FONT_LABEL), fg=FG_DIM, bg=coach_bg,
+                ).pack(side="left", padx=(8, 0))
+            self._draw_coach_controls(coach_head, state, bg=coach_bg)
+            if state.has_coach_line:
                 self._label(
                     coach, state.coach_line, font=self._f(FONT_BODY), fg=FG, bg=BG_PANEL, wraplength=self._px(WRAP_PX),
                 ).pack(fill="x", padx=8, pady=(2, 8))
             else:
                 self._label(
-                    self._body, state.coach_line, font=self._f(FONT_LABEL), fg=FG_DIM,
-                ).pack(fill="x", padx=PAD, pady=(0, PAD))
+                    coach, state.coach_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG,
+                ).pack(fill="x", pady=(2, 0))
+                if state.coach_general and state.coach_mode == "off":
+                    self._label(
+                        coach, COACH_GENERAL_OFF_HINT, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG,
+                        wraplength=self._px(WRAP_PX),
+                    ).pack(fill="x", pady=(2, 0))
         else:
             # Says what this run IS, once, and makes no promise about anything
             # arriving later.

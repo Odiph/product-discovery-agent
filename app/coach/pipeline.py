@@ -82,8 +82,23 @@ from app.coach.context import ContextItem, SurveyItem
 from app.coach.coverage import EVENT_COVERAGE_ASKED, CoverageState
 from app.coach.health import CoachHealth
 from app.coach import reasoning_client
+from app.coach.mode_events import (  # noqa: F401 -- EVENT_COACH_HIDDEN is re-exported
+    EVENT_COACH_HIDDEN,
+    EVENT_COACH_MUTED,
+    EVENT_COACH_OFF,
+    EVENT_COACH_ON,
+    EVENT_COACH_UNMUTED,
+    EVENT_SUGGESTION_MUTED,
+    MODE_EVENTS,
+)
+from app.control import COACH_MODE_MUTED, COACH_MODE_OFF, COACH_MODE_ON, COACH_MODES
 from app.session.reader import read_session
 from app.session.store import SegmentRecord, SessionStore, latency_stats
+
+# `SuggestionRecord.withheld` values (2026-11-28): why the OPERATOR, not the
+# critic, kept a candidate off the screen.
+WITHHELD_MUTED = "muted"
+WITHHELD_COACH_OFF = "coach-off"
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +123,12 @@ EVENT_SUGGESTION_REPEATED = "coach-suggestion-repeated"
 # indistinguishable from "the coach died quietly" -- which is the single
 # question a quiet panel makes an interviewer ask.
 EVENT_SUGGESTION_DECLINED = "coach-suggestion-declined"
+
+# The operator's coach controls (2026-11-25, the overlay's hide / mute / off),
+# pinned in `app/coach/mode_events.py` so post-call readers can import them
+# without this module. One event per real change, so the post-call reading can
+# tell a coach that went quiet from one the operator muted or switched off.
+_MODE_EVENTS = MODE_EVENTS
 
 
 def _parse_iso(timestamp: str) -> datetime:
@@ -181,6 +202,7 @@ class SuggestionPipeline:
         repeat_prompt_recent: int = repetition.DEFAULT_PROMPT_RECENT,
         queue_maxsize: int = 1,
         on_ranked: Optional[Callable[["list[generate.Candidate]"], None]] = None,
+        skipped_provider: Callable[[], "frozenset[str]"] = frozenset,
     ) -> None:
         self._client = client
         self._store = store
@@ -217,6 +239,19 @@ class SuggestionPipeline:
         # broadcast to -- this plan passes nothing, so the pipeline is fully
         # testable and fully useful with no surface at all (§D9).
         self._on_ranked = on_ranked
+        # The operator's skips (`app/coach/skips.py`), read once per cycle so
+        # the coach stops advancing to a question already answered. Defaulted,
+        # but gate 26 still forces the live caller to pass it.
+        self._skipped_provider = skipped_provider
+
+        # The operator's mode, set from the control-channel thread and read on
+        # this class's worker thread, hence the lock. Read at each DECISION
+        # (before generate, before critique, at display) rather than once per
+        # cycle, so a toggle applies to the cycle already in flight.
+        self._mode_lock = threading.Lock()
+        self._mode = COACH_MODE_ON
+        self._triggers_skipped = 0
+        self._close_replayed_gap()
 
         self._queue: "queue.Queue[SegmentRecord]" = queue.Queue(maxsize=queue_maxsize)
         self._stop_event = threading.Event()
@@ -239,6 +274,74 @@ class SuggestionPipeline:
     def health(self) -> CoachHealth:
         return self._health
 
+    @property
+    def mode(self) -> str:
+        with self._mode_lock:
+            return self._mode
+
+    def set_mode(self, mode: str, *, at_start: bool = False) -> str:
+        """The operator's coach control. Returns the mode reached. Writes one
+        event per real change and none when nothing changes; raises
+        `ValueError` for a mode that does not exist.
+
+        `at_start` (2026-11-28): the mode the recording STARTED in, set from
+        the overlay's remembered choice before any segment. Marked in the
+        event's detail so the report says "started off", never "off by you"."""
+        if mode not in COACH_MODES:
+            raise ValueError(f"unknown coach mode {mode!r}")
+        with self._mode_lock:
+            previous = self._mode
+            if mode == previous:
+                return mode
+            if previous == COACH_MODE_OFF:
+                event = EVENT_COACH_ON
+                detail = {"to": mode, "triggers_skipped": self._triggers_skipped}
+                self._triggers_skipped = 0
+            elif mode == COACH_MODE_OFF:
+                event, detail = EVENT_COACH_OFF, {"from": previous}
+            elif mode == COACH_MODE_MUTED:
+                event, detail = EVENT_COACH_MUTED, {}
+            else:
+                event, detail = EVENT_COACH_UNMUTED, {}
+            if at_start:
+                detail = {**detail, "at_start": True}
+            self._store.append_event(event=event, speaker=SPEAKER_INTERVIEWEE, detail=detail)
+            if mode == COACH_MODE_OFF:
+                # Off pauses the script tracker too (nothing goes to the model),
+                # so this session's record of which questions were asked is no
+                # longer complete. Post-call readers read this flag and treat
+                # silence as "check by hand", never "never asked" (2026-11-28).
+                self._store.update_metadata({"coach_was_off": True})
+            self._mode = mode
+            return mode
+
+    def _close_replayed_gap(self) -> None:
+        """A resumed session restarts with the coach on. If its record last
+        left the coach muted or off, say it came back on, so no reader sees a
+        stretch that never ends."""
+        last = None
+        for record in read_session(self._store.session_dir).records_of_kind("event"):
+            if record.get("event") in _MODE_EVENTS:
+                last = record
+        if last is None:
+            return
+        left_quiet = last["event"] in (EVENT_COACH_MUTED, EVENT_COACH_OFF) or (
+            last["event"] == EVENT_COACH_ON and (last.get("detail") or {}).get("to") == COACH_MODE_MUTED
+        )
+        if left_quiet:
+            self._store.append_event(
+                event=EVENT_COACH_ON, speaker=SPEAKER_INTERVIEWEE,
+                detail={"to": COACH_MODE_ON, "resumed": True},
+            )
+
+    def _is_off(self) -> bool:
+        """Whether the coach is off, counting the turn it did not coach."""
+        with self._mode_lock:
+            if self._mode == COACH_MODE_OFF:
+                self._triggers_skipped += 1
+                return True
+            return False
+
     def latency_summary(self) -> dict:
         return pipeline_latency_summary(
             self._cycle_latencies, session_start_grounding_s=self._session_start_grounding_s
@@ -260,7 +363,13 @@ class SuggestionPipeline:
         Never blocks, never raises, never touches the network. A full queue
         (a cycle already has one queued-but-unstarted trigger) drops the
         OLDEST queued entry and records a named event -- never a failure --
-        before enqueuing the new one."""
+        before enqueuing the new one.
+
+        With the coach off the record is counted and dropped: no queue entry,
+        no model call, and no per-turn event (the `coach-on` event carries the
+        count)."""
+        if self._is_off():
+            return
         try:
             self._queue.put_nowait(record)
         except queue.Full:
@@ -369,6 +478,8 @@ class SuggestionPipeline:
         judgments: "Sequence[critic.Judgment]",
         trigger: SegmentRecord,
         shown_indices: "frozenset[int]" = frozenset(),
+        withheld_indices: "frozenset[int]" = frozenset(),
+        withheld_reason: "Optional[str]" = None,
     ) -> None:
         """Every candidate the cycle ever produced -- shown, ranked down, or
         dropped, or never vetted at all -- is recorded here (COACH-04/§D8).
@@ -407,10 +518,14 @@ class SuggestionPipeline:
                 grounding_ids=candidate.grounding_ids,
                 target_hypothesis_id=candidate.target_hypothesis_id,
                 proposed_state=candidate.proposed_state,
+                withheld=(withheld_reason if candidate.index in withheld_indices else None),
             )
 
     def _process(self, trigger: SegmentRecord) -> None:
         self._interviewee_segments.append(trigger)
+        # Queued before the coach was switched off: no model call for it.
+        if self._is_off():
+            return
         detected_language = language.detect_language(
             self._interviewee_segments,
             window_s=self._language_window_s,
@@ -445,6 +560,7 @@ class SuggestionPipeline:
                 # What the operator has already been shown, so this call stops
                 # re-proposing it. The measured cause of a 32%-repeat run.
                 recently_shown=self._recent.for_prompt(self._repeat_prompt_recent),
+                skipped=self._skipped_provider(),
                 model=self._model,
                 max_tokens=self._generate_max_tokens,
                 timeout_s=self._generate_timeout_s,
@@ -456,6 +572,17 @@ class SuggestionPipeline:
                 detail={"stage": "generate", "error_type": type(exc).__name__, "stop_reason": exc.stop_reason},
             )
             self._health = self._health.with_failure()
+            return
+
+        if self.mode == COACH_MODE_OFF:
+            # Switched off while generate was in flight: no critique call. The
+            # candidates are still written, unvetted and unshown, so nothing
+            # the coach proposed is lost from the record -- marked as cut off by
+            # the operator, so no reader mistakes them for a failed critique.
+            self._write_suggestion_records(
+                candidates, judgments=(), trigger=trigger,
+                withheld_indices=frozenset(c.index for c in candidates), withheld_reason=WITHHELD_COACH_OFF,
+            )
             return
 
         try:
@@ -505,6 +632,8 @@ class SuggestionPipeline:
         # two. Ranking is pure and deterministic, so asking it for every
         # survivor costs nothing (`critic.rank_candidates`).
         ordered = critic.rank_candidates(candidates, judgments, max_shown=len(candidates))
+        # Read once, here, for the whole display decision below.
+        withheld = self.mode != COACH_MODE_ON
         ranked: "list[generate.Candidate]" = []
         suppressed = 0
         recent = self._recent
@@ -533,7 +662,21 @@ class SuggestionPipeline:
             # was repeated across cycles, but nothing made within-cycle
             # duplication impossible either.
             recent = recent.remember(candidate.text)
-        self._recent = recent
+        withheld_indices: "frozenset[int]" = frozenset()
+        withheld_reason = WITHHELD_COACH_OFF if self.mode == COACH_MODE_OFF else WITHHELD_MUTED
+        if withheld:
+            # Muted (or switched off mid-cycle): ranked exactly as usual, but
+            # nothing reaches the operator, so nothing joins the repetition
+            # window either -- it must only remember what was actually SEEN.
+            withheld_indices = frozenset(c.index for c in ranked)
+            if ranked:
+                self._store.append_event(
+                    event=EVENT_SUGGESTION_MUTED, speaker=SPEAKER_INTERVIEWEE,
+                    detail={"would_show": len(ranked)},
+                )
+            ranked = []
+        else:
+            self._recent = recent
         if suppressed:
             # Counts only, never candidate text (D-08's two-tier rule, T-04-27).
             # Recorded because a silent guard is indistinguishable from a coach
@@ -558,12 +701,15 @@ class SuggestionPipeline:
                 detail={"declined": declined, "shown": len(ranked)},
             )
         shown_indices = frozenset(c.index for c in ranked)
-        self._write_suggestion_records(candidates, judgments=judgments, trigger=trigger, shown_indices=shown_indices)
+        self._write_suggestion_records(
+            candidates, judgments=judgments, trigger=trigger, shown_indices=shown_indices,
+            withheld_indices=withheld_indices, withheld_reason=withheld_reason,
+        )
 
         self._cycle_latencies.append(self._cycle_latency_s(trigger))
         self._health = self._health.with_success()
 
-        if self._on_ranked is not None:
+        if self._on_ranked is not None and not withheld:
             try:
                 self._on_ranked(ranked)
             except Exception as exc:  # noqa: BLE001 -- a broadcast-callback failure must never

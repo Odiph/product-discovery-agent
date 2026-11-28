@@ -208,4 +208,4 @@ def _print_tree(tree) -> None:
         if hole.ask:
             print(f"      ask: {hole.ask}")
     if tree.more:
-        print(f"  ...and {tree.more} more: see the tree in the hub (`python -m app hub`).")
+        print(f"  ...and {tree.more} more: see the tree in the hub (`.venv\\Scripts\\python -m app hub`).")

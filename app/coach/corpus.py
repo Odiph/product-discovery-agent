@@ -38,6 +38,7 @@ separately pinned package).
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Optional, Sequence
 
@@ -483,6 +484,12 @@ def tree_problems(hypotheses: "Sequence[Hypothesis]") -> "tuple[str, ...]":
     return tuple(problems)
 
 
+def _skipped_id(entry: object, index: int) -> str:
+    if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+        return entry["id"]
+    return f"#{index}"
+
+
 def _item_label(entry: object, index: int) -> str:
     if isinstance(entry, dict) and "id" in entry:
         return repr(entry["id"])
@@ -581,7 +588,49 @@ def validate_citation_span(seqs: "Sequence[int]", *, speaker_by_seq: "Mapping[in
         )
 
 
-def load_facts(context_dir: "Path | str", *, sessions_root: "Optional[Path | str]") -> "tuple[Fact, ...]":
+EVENT_FACTS_SKIPPED = "facts-skipped"
+"""Transcript event written by `start` when it skipped facts that fail
+validation. Detail is exactly `{"count": int, "ids": [str, ...]}`: ids only,
+never a fact's text (gate 12)."""
+
+
+@dataclass(frozen=True)
+class SkippedFact:
+    """One fact `load_facts` skipped in tolerant mode. `reason` names the rule
+    that failed and never the input value: a fact carries a verbatim quote,
+    which is transcript text, and this reason is printed to the console and
+    the overlay log."""
+
+    id: str
+    reason: str
+    path: str
+
+
+def _validation_reason(exc: ValidationError) -> str:
+    """`loc: msg` per error, with the rejected value cut out of the message.
+    Some validators echo it (`got 'value'`), and a malformed fact's value can
+    be transcript text; this reason goes to the console and the overlay log."""
+    reasons = []
+    for error in exc.errors(include_url=False):
+        msg = str(error.get("msg", ""))
+        value = error.get("input")
+        if isinstance(value, str) and value:
+            msg = msg.replace(repr(value), "<value>")
+            if len(value) >= 4:
+                # A bare echo too, but never for a short value: replacing
+                # "e" everywhere would garble the message, and a value that
+                # short carries no transcript text.
+                msg = msg.replace(value, "<value>")
+        reasons.append(f"{'.'.join(str(part) for part in error.get('loc', ()))}: {msg}")
+    return "; ".join(reasons)
+
+
+def load_facts(
+    context_dir: "Path | str",
+    *,
+    sessions_root: "Optional[Path | str]",
+    skipped_sink: "Optional[list[SkippedFact]]" = None,
+) -> "tuple[Fact, ...]":
     """Reads `context/facts.json`. `sessions_root` is a REQUIRED keyword
     argument that is explicitly nullable, so a caller must consciously decide
     whether the D-06 span-validity check runs -- a default that skipped it
@@ -592,7 +641,14 @@ def load_facts(context_dir: "Path | str", *, sessions_root: "Optional[Path | str
     specific span-validity condition that failed. Raises
     `CorpusValidationError` naming the offending item if the file is missing,
     unreadable, not a JSON array, any item is malformed, or an id is
-    duplicated -- the same four-way ladder `context.py`'s own loaders use."""
+    duplicated -- the same four-way ladder `context.py`'s own loaders use.
+
+    `skipped_sink`: `None` (every existing caller) keeps that strict ladder.
+    A list makes a per-ITEM problem (malformed item, duplicate id, span
+    validity) skip that one fact and append a `SkippedFact` instead of
+    raising. File-level problems still raise in both modes: they mean
+    corruption, not one stale item. Only the live `start` path passes a list
+    -- a stale past fact must never cost the operator a call."""
     path = Path(context_dir) / FACTS_FILENAME
     if not path.is_file():
         raise CorpusValidationError(f"{path} does not exist -- no facts have been extracted yet.")
@@ -610,10 +666,18 @@ def load_facts(context_dir: "Path | str", *, sessions_root: "Optional[Path | str
         try:
             fact = Fact.model_validate(entry)
         except ValidationError as exc:
+            if skipped_sink is not None:
+                skipped_sink.append(SkippedFact(
+                    id=_skipped_id(entry, index), reason=_validation_reason(exc), path=str(path),
+                ))
+                continue
             raise CorpusValidationError(
                 f"{path} item {_item_label(entry, index)} is invalid: {exc}"
             ) from exc
         if fact.id in seen_ids:
+            if skipped_sink is not None:
+                skipped_sink.append(SkippedFact(id=fact.id, reason="duplicate id", path=str(path)))
+                continue
             raise CorpusValidationError(f"{path} item {fact.id!r} is a duplicate id.")
         seen_ids.add(fact.id)
         if sessions_root is not None:
@@ -622,6 +686,9 @@ def load_facts(context_dir: "Path | str", *, sessions_root: "Optional[Path | str
             try:
                 validate_citation_span(fact.seqs, speaker_by_seq=speakers_by_session[fact.session_id])
             except SpanValidityError as exc:
+                if skipped_sink is not None:
+                    skipped_sink.append(SkippedFact(id=fact.id, reason=str(exc), path=str(path)))
+                    continue
                 raise CorpusValidationError(f"{path} item {fact.id!r} {exc}") from exc
         items.append(fact)
     return tuple(items)

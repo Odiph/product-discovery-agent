@@ -54,6 +54,10 @@ context/*
 # afford to be total. Gate 29 asserts it over concrete artifact paths.
 projects/
 
+# The overlay's crash logs (app/overlay/crashlog.py). Local only: never committed,
+# never in the public tree, never in `export`.
+logs/
+
 # The coach eval's GENERATED artifacts (benchmark/eval/). The interview script
 # is source and ships; everything below is rebuilt from it by `build_audio.py`
 # in about two minutes, and the audio alone is ~145 MB. `*.wav` above already
@@ -88,3 +92,7 @@ models/
 
 # Claude Code agent worktrees (local, per session)
 .claude/worktrees/
+
+# The overlay's remembered coach start modes (app/overlay/coach_memory.py).
+.overlay-settings.json
+.overlay-settings.json.tmp

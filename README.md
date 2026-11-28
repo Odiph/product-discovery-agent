@@ -18,7 +18,9 @@ one comes with a question to ask.
 **During the call.** A small window sits on top of your video call. It shows
 the next question in your guide and, when the interviewee says something worth
 digging into, the follow-up to ask. A second pass drops any suggestion that
-leads, pitches, or fishes for compliments (the Mom Test rules).
+leads, pitches, or fishes for compliments (the Mom Test rules). You can skip a
+guide question that already got answered, and hide, mute or turn off the coach
+at any point; all of it can be undone and shows up in the reports afterwards.
 
 **After the call.** Each interview becomes short claims, each tied to the
 moment it was said. Across interviews they build one opportunity solution tree
@@ -35,12 +37,23 @@ The hub marks what each interview changed on the tree: ▲ stronger, ▼ weaker,
 
 ## Install
 
+Windows 10 or 11, with **Python 3.12** (newer versions are untested; get it
+from python.org).
+
 ```
 git clone https://github.com/Odiph/product-discovery-agent C:\src\pda
 cd C:\src\pda
-py -3 -m venv .venv
+py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m app setup
 ```
+
+`setup` checks the install and adds a desktop and Start-menu icon that opens
+the overlay.
+
+**After updating** (`git pull`), run
+`.venv\Scripts\python.exe -m pip install -r requirements.txt` again: a new
+version can need a new package (the tray icon does).
 
 ## Use it
 
@@ -58,13 +71,36 @@ what to ask next time.
    and your hypotheses. A hypothesis can't be saved without what would prove
    it wrong.
 3. `precheck`: confirm both sides of the call have sound.
-4. Double-click `start-overlay.bat`, pick a project, and record.
+4. Double-click `start-overlay.bat` (or the desktop icon `setup` adds), pick a
+   project, and record. The overlay stays in the Windows tray between calls.
 5. Afterwards: `extract --all --yes` pulls the claims,
    `synthesize --yes` rebuilds the tree (run it without `--yes` first to see the cost),
    and `hub` opens the review page.
 
 Already have recordings or transcripts? `import <file-or-folder>`; for a
 transcript, add `--me <your speaker name>`.
+
+## What it costs
+
+You pay the two services with your own keys; this tool charges nothing.
+
+- **Transcription (Soniox)** is billed by the minute of audio: for the whole
+  of every recording, whatever the coach is doing, even with it off. Also for
+  `import` of a recording, `diarize-after` and `precheck`.
+- **The live coach (Anthropic, or another provider you point it at)** is
+  billed while it is on or muted (muted still runs it): a suggestion cycle
+  after the interviewee speaks, and a check of each of your own turns against
+  the script. **Off** sends nothing to the model. A recording starts the way
+  you last left the coach; unfiled ones start off until you first turn it on.
+- **After the call**, these call the model: `extract`, `synthesize`,
+  `coverage`, `critique-questions`, `kb` digest, `prep --draft`, and
+  `missed` / `themes` with `--group model`. Most show what they would send and
+  run only with `--yes`; check a command's `--help` before running it.
+- Free (local files only): `demo`, `hub`, `tree`, `render`, `export`,
+  `forget`, and `prep` / `missed` without the options above.
+
+The guide has the measured per-interview cost of each coach model
+([Pointing the coach at a different model](docs/GUIDE.md#pointing-the-coach-at-a-different-model)).
 
 ## From Claude Code
 

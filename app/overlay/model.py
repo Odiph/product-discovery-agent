@@ -133,10 +133,33 @@ STATUS_STREAM_DOWN_TEXT = "transcription stopped on the laptop"
 RECORD_HINT_TEXT = "hold Ctrl and click to start"
 STOP_HINT_TEXT = "hold Ctrl and click to stop"
 QUIT_WHILE_RECORDING_HINT_TEXT = "Ctrl+Escape to stop the interview and quit"
+# The tray's Quit during a recording asks this first (the user, 2026-11-27:
+# quitting stopped the recording and the overlay vanished with no word, which
+# read as a crash). Ctrl+Escape, the deliberate key, does not ask.
+QUIT_CONFIRM_TEXT = "Stop the recording and quit?"
+QUIT_CONFIRM_YES = "stop and quit"
+QUIT_CONFIRM_NO = "keep recording"
 
 # How long a hint stays on screen. Long enough to read mid-conversation,
 # short enough that it is gone before it becomes another thing to ignore.
 HINT_VISIBLE_MS = 2600
+
+# --- the operator's coach and script controls (2026-11-25) -----------------
+#
+# Muted and off are QUIET states, and each says which: "muted" still records
+# every suggestion, "off" makes none. Both must read differently from
+# "listening..." (the coach is on and has nothing yet) and from the two
+# no-coach lines above, which is the standing rule for this region.
+COACH_MUTED_TEXT = "coach muted -- still running, suggestions saved"
+COACH_OFF_TEXT = "coach off -- nothing sent to the AI"
+# A GENERAL coach (an unfiled recording, 2026-11-27): no brief or survey behind
+# it. The header says so, and switched off it says what turning on would give.
+COACH_GENERAL_TAG = "general"
+COACH_GENERAL_OFF_HINT = "no project brief here: turning on gives general interviewing advice"
+
+# How long `undo` stays beside `skip` after a skip. Long enough to notice a
+# misclick mid-sentence, short enough not to become one more control to read.
+UNDO_VISIBLE_S = 8
 
 
 def quit_is_allowed(phase: str) -> bool:
@@ -225,6 +248,26 @@ class OverlayState:
     The only test of it drove this controller against a fake session. Fixed in
     `app/main.py::_set_microphone`, and tested against a REAL one-sided run."""
 
+    coach_mode: str = "on"
+    """The coach mode the interview REPORTED (`[coach-state]`): on, muted or
+    off. Set optimistically on click, then corrected by the report, exactly
+    like `mic_on`."""
+
+    next_question_id: "Optional[str]" = None
+    """The id of the question on the panel: the one a skip names."""
+
+    skipped_count: int = 0
+    undo_question_id: "Optional[str]" = None
+    undo_expires_s: int = 0
+
+    coach_general: bool = False
+    """The coach has no grounding (`start --general-coach`): an unfiled
+    recording. There is no survey, so no NEXT QUESTION panel."""
+
+    quit_confirming: bool = False
+    """The tray's Quit was chosen mid-recording and the overlay is asking
+    whether to stop and quit. The recording carries on while it asks."""
+
     coach_confirmed: "Optional[bool]" = None
     """Whether a coach actually came up, as reported by the interview itself.
 
@@ -254,7 +297,13 @@ class OverlayState:
         return OverlayState()
 
     def recording(
-        self, project: str, *, coached: bool = True, loopback_only: bool = False
+        self,
+        project: str,
+        *,
+        coached: bool = True,
+        loopback_only: bool = False,
+        general: bool = False,
+        coach_mode: str = "on",
     ) -> "OverlayState":
         """A FRESH state, never a `replace` of this one -- see `cancelled()`
         for why a half-made selection must not survive into an interview.
@@ -268,6 +317,10 @@ class OverlayState:
             loopback_only=loopback_only,
             # A one-sided run starts with the device already not open.
             mic_on=not loopback_only,
+            # The mode the run was ASKED to start in; the interview's own
+            # `[coach-state]` report corrects it if it reached another.
+            coach_general=general,
+            coach_mode=coach_mode,
         )
 
     def with_microphone(self, enabled: bool) -> "OverlayState":
@@ -277,10 +330,37 @@ class OverlayState:
         return replace(self, mic_on=enabled)
 
     def ticked(self, elapsed_s: int) -> "OverlayState":
+        if self.undo_question_id is not None and elapsed_s >= self.undo_expires_s:
+            return replace(self, elapsed_s=elapsed_s, undo_question_id=None)
         return replace(self, elapsed_s=elapsed_s)
 
+    def with_coach_mode(self, mode: str) -> "OverlayState":
+        """Any mode but `on` also clears the card: a muted coach must not leave
+        its last suggestion standing on the panel."""
+        if mode == "on":
+            return replace(self, coach_mode=mode)
+        return replace(self, coach_mode=mode, coach_primary=None)
+
+    def coach_hidden(self) -> "OverlayState":
+        return replace(self, coach_primary=None)
+
+    def skipped(self, question_id: str) -> "OverlayState":
+        return replace(
+            self, undo_question_id=question_id, undo_expires_s=self.elapsed_s + UNDO_VISIBLE_S,
+        )
+
+    def undo_used(self) -> "OverlayState":
+        return replace(self, undo_question_id=None)
+
+    def asking_to_quit(self) -> "OverlayState":
+        return replace(self, quit_confirming=True)
+
+    def quit_declined(self) -> "OverlayState":
+        return replace(self, quit_confirming=False)
+
     def stopping(self) -> "OverlayState":
-        return replace(self, phase=STATE_STOPPING)
+        # A stop under way answers the question: nothing is left to ask.
+        return replace(self, phase=STATE_STOPPING, quit_confirming=False)
 
     def failed(self, message: str) -> "OverlayState":
         return replace(self, phase=STATE_IDLE, error=message)
@@ -311,6 +391,8 @@ class OverlayState:
             return replace(
                 self,
                 next_question=text,
+                next_question_id=message.get("next_question_id"),
+                skipped_count=int(message.get("skipped_count") or 0),
                 asked_count=int(message.get("asked_count") or 0),
                 total_count=int(message.get("total_count") or 0),
             )
@@ -329,6 +411,10 @@ class OverlayState:
             # crossed the seam. `test_overlay_model.py` now feeds this the
             # REAL payload builder's output.
             primary = message.get("primary")
+            if self.coach_mode != "on":
+                # The interview sends nothing while muted or off, so this is a
+                # broadcast already in flight when the operator clicked.
+                return self
             return replace(self, coach_primary=primary or None)
         if kind == "server_status":
             # The one message about the CAPTURE, and it was dropped by the
@@ -466,7 +552,31 @@ class OverlayState:
 
     @property
     def coach_line(self) -> str:
+        if self.coach_mode == "muted":
+            return COACH_MUTED_TEXT
+        if self.coach_mode == "off":
+            return COACH_OFF_TEXT
         return self.coach_primary or COACH_RESTING_TEXT
+
+    @property
+    def shows_question_panel(self) -> bool:
+        """The NEXT QUESTION region: coaching, with a survey to advance. A
+        general coach has none."""
+        return self.shows_coaching and not self.coach_general
+
+    @property
+    def shows_coach_controls(self) -> bool:
+        """The hide / mute / off row and the skip control: exactly where the
+        coaching regions are drawn, and nowhere else."""
+        return self.shows_coaching
+
+    @property
+    def can_skip(self) -> bool:
+        return self.next_question_id is not None
+
+    @property
+    def shows_undo(self) -> bool:
+        return self.undo_question_id is not None
 
     @property
     def has_coach_line(self) -> bool:
@@ -474,7 +584,10 @@ class OverlayState:
 
     @property
     def progress_line(self) -> str:
-        return f"{self.asked_count} of {self.total_count} asked"
+        line = f"{self.asked_count} of {self.total_count} asked"
+        if self.skipped_count:
+            line += f", {self.skipped_count} skipped"
+        return line
 
 
 def format_elapsed(elapsed_s: int) -> str:

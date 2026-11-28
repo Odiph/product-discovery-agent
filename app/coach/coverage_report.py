@@ -37,11 +37,12 @@ an asked question whose text is gone is a fact about the record, not noise.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from app.coach.context import SurveyItem
 from app.coach.coverage import EVENT_COVERAGE_ASKED
+from app.coach.skips import skipped_question_ids
 
 # The detail key the live writer uses. Imported in spirit, pinned here by a
 # gate-style test rather than by import, because it is a dict key inside a
@@ -62,10 +63,13 @@ class SurveyCoverage:
     unasked: "tuple[SurveyItem, ...]"
     orphaned_question_ids: "tuple[str, ...]"
     survey_source: str
+    skipped: "tuple[SurveyItem, ...]" = ()
+    """Moved past by the operator as already answered, and never asked
+    (2026-11-25). Neither asked nor unasked: its own column."""
 
     @property
     def total(self) -> int:
-        return len(self.asked) + len(self.unasked)
+        return len(self.asked) + len(self.unasked) + len(self.skipped)
 
     @property
     def is_reportable(self) -> bool:
@@ -102,6 +106,16 @@ def asked_question_ids(records: "Iterable[Mapping[str, Any]]") -> "tuple[str, ..
     return tuple(seen)
 
 
+def reached_question_ids(records: "Iterable[Mapping[str, Any]]") -> "tuple[str, ...]":
+    """Asked ids, then skipped-and-never-asked ids, once each: every question
+    this interview got an answer to, for readers asking "what is still open"
+    (prep's never-reached list, the hub's project standing). A skip means the
+    answer came up unasked, so it is reached; it is still never "asked"."""
+    records = list(records)
+    asked_ids = asked_question_ids(records)
+    return asked_ids + tuple(q for q in skipped_question_ids(records) if q not in asked_ids)
+
+
 def coverage_for_session(
     records: "Iterable[Mapping[str, Any]]",
     *,
@@ -113,8 +127,9 @@ def coverage_for_session(
     `session_survey` is `session.json`'s `context_survey` -- the survey as it
     was AT THE TIME. `project_survey` is the live artifact, used only when the
     session recorded none, and flagged when it is."""
+    records = list(records)
     return coverage_from_ids(asked_question_ids(records), session_survey=session_survey,
-                             project_survey=project_survey)
+                             project_survey=project_survey, skipped_ids=skipped_question_ids(records))
 
 
 def coverage_from_ids(
@@ -122,6 +137,7 @@ def coverage_from_ids(
     *,
     session_survey: "Optional[Sequence[Mapping[str, Any]]]",
     project_survey: "Optional[Sequence[SurveyItem]]" = None,
+    skipped_ids: "Sequence[str]" = (),
 ) -> SurveyCoverage:
     """`coverage_for_session` from question ids already in hand: the hub's
     reading of an interview with no live record (`app/web/review_coverage.py`),
@@ -136,11 +152,16 @@ def coverage_from_ids(
     asked = tuple(by_id[qid] for qid in asked_ids if qid in by_id)
     orphaned = tuple(qid for qid in asked_ids if qid not in by_id)
     asked_set = set(asked_ids)
+    # Asked wins: a skipped question the interviewer later put is asked.
+    skipped = tuple(by_id[qid] for qid in skipped_ids if qid in by_id and qid not in asked_set)
+    skipped_set = {item.id for item in skipped}
     unasked = tuple(
-        item for item in sorted(survey, key=lambda i: i.order) if item.id not in asked_set
+        item for item in sorted(survey, key=lambda i: i.order)
+        if item.id not in asked_set and item.id not in skipped_set
     )
     return SurveyCoverage(
         asked=asked, unasked=unasked, orphaned_question_ids=orphaned, survey_source=source,
+        skipped=skipped,
     )
 
 
@@ -173,6 +194,10 @@ class ProjectSurveyStanding:
     """question id -> the session ids that asked it, in the order encountered."""
 
     sessions_read: int
+    skipped_in_sessions: "dict[str, tuple[str, ...]]" = field(default_factory=dict)
+    """question id -> the sessions that skipped it as answered without asking
+    it (2026-11-25). Such a question is not in `never_asked`, and is not in
+    `asked_in_sessions` either: a skip is never an ask."""
 
     def times_asked(self, question_id: str) -> int:
         return len(self.asked_in_sessions.get(question_id, ()))
@@ -182,6 +207,7 @@ def project_survey_standing(
     per_session_asked: "Mapping[str, Sequence[str]]",
     *,
     survey: "Sequence[SurveyItem]",
+    per_session_skipped: "Optional[Mapping[str, Sequence[str]]]" = None,
 ) -> ProjectSurveyStanding:
     """Fold many sessions' asked-ids into one standing.
 
@@ -193,11 +219,18 @@ def project_survey_standing(
     for session_id in sorted(per_session_asked):
         for question_id in per_session_asked[session_id]:
             asked_in.setdefault(question_id, []).append(session_id)
+    skipped_in: "dict[str, list[str]]" = {}
+    for session_id in sorted(per_session_skipped or {}):
+        for question_id in (per_session_skipped or {})[session_id]:
+            if session_id not in asked_in.get(question_id, ()):
+                skipped_in.setdefault(question_id, []).append(session_id)
     never = tuple(
-        item for item in sorted(survey, key=lambda i: i.order) if item.id not in asked_in
+        item for item in sorted(survey, key=lambda i: i.order)
+        if item.id not in asked_in and item.id not in skipped_in
     )
     return ProjectSurveyStanding(
         never_asked=never,
         asked_in_sessions={qid: tuple(sessions) for qid, sessions in asked_in.items()},
         sessions_read=len(per_session_asked),
+        skipped_in_sessions={qid: tuple(sessions) for qid, sessions in skipped_in.items()},
     )

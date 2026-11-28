@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional, Sequence
+from typing import AbstractSet, Any, Mapping, Optional, Sequence
 
 from app.coach import prompts, reasoning_client
 from app.coach.context import FACT_ID_PREFIX, ContextItem, SurveyItem
@@ -231,6 +231,7 @@ def assemble_generate_request(
     process: str,
     knowledge: Sequence[Any],
     recently_shown: Sequence[str],
+    skipped: "AbstractSet[str]" = frozenset(),
     transcript_cache_chunk: int = prompts.TRANSCRIPT_CACHE_CHUNK,
     model: str,
     max_tokens: int,
@@ -291,7 +292,7 @@ def assemble_generate_request(
         },
         {
             "type": "text",
-            "text": prompts.survey_block(survey, asked),
+            "text": prompts.survey_block(survey, asked, skipped, general=not hypotheses),
             "cache_control": {"type": "ephemeral"},
         },
     ]
@@ -317,7 +318,7 @@ def assemble_generate_request(
                     + "\n\n"
                     + prompts.language_instruction(detected_language)
                     + "\n\n"
-                    + prompts.decision_instruction(tool_name=GENERATE_TOOL_NAME)
+                    + prompts.decision_instruction(tool_name=GENERATE_TOOL_NAME, has_plan=bool(survey or hypotheses))
                 ),
             }
         ],
@@ -444,6 +445,7 @@ def run_generate(
     process: str,
     knowledge: Sequence[Any],
     recently_shown: Sequence[str],
+    skipped: "AbstractSet[str]" = frozenset(),
     transcript_cache_chunk: int = prompts.TRANSCRIPT_CACHE_CHUNK,
     model: str,
     max_tokens: int,
@@ -473,6 +475,7 @@ def run_generate(
         process=process,
         knowledge=knowledge,
         recently_shown=recently_shown,
+        skipped=skipped,
         transcript_cache_chunk=transcript_cache_chunk,
         model=model,
         max_tokens=max_tokens,

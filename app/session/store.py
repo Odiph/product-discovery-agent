@@ -148,6 +148,12 @@ class SuggestionRecord:
     grounding_ids: "tuple[str, ...]" = ()
     target_hypothesis_id: Optional[str] = None
     proposed_state: Optional[str] = None
+    # WHY an unshown candidate was not shown when it was the operator's choice,
+    # not the critic's (2026-11-28): "muted" (it would have been shown) or
+    # "coach-off" (switched off before it was vetted). None otherwise. Without
+    # it the timeline read a muted suggestion as "DROPPED" and a switched-off
+    # one as "critique failed".
+    withheld: Optional[str] = None
 
 
 def _now_iso() -> str:
@@ -368,6 +374,7 @@ class SessionStore:
         grounding_ids: "tuple[str, ...]" = (),
         target_hypothesis_id: Optional[str] = None,
         proposed_state: Optional[str] = None,
+        withheld: Optional[str] = None,
     ) -> SuggestionRecord:
         """Same lock-then-write-then-fsync shape as `append_segment`/
         `append_event` (plan 04-02, COACH-04) -- one fsync per record, no new
@@ -404,6 +411,7 @@ class SessionStore:
                 grounding_ids=tuple(grounding_ids),
                 target_hypothesis_id=target_hypothesis_id,
                 proposed_state=proposed_state,
+                withheld=withheld,
             )
             self._write(record)
         logger.debug(

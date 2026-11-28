@@ -64,7 +64,12 @@ WIRE_SUGGESTION_KEYS = frozenset({"type", "primary", "alternatives"})
 # glancing (COACH-06) -- a full checklist invites reading. `asked_count`/
 # `total_count` give position without giving a list to scan.
 WIRE_SURVEY_KEYS = frozenset(
-    {"type", "next_question_id", "next_question_text", "next_question_order", "asked_count", "total_count"}
+    {
+        "type", "next_question_id", "next_question_text", "next_question_order", "asked_count", "total_count",
+        # A count only: how many questions the operator skipped as already
+        # answered (2026-11-25). Never the ids.
+        "skipped_count",
+    }
 )
 
 
@@ -112,7 +117,8 @@ def suggestion_payload(
 
 
 def survey_payload(
-    survey: "Sequence[SurveyItem]", *, asked: "AbstractSet[str]"
+    survey: "Sequence[SurveyItem]", *, asked: "AbstractSet[str]",
+    skipped: "AbstractSet[str]" = frozenset(),
 ) -> dict[str, Any]:
     """Projects the survey and the current coverage state onto the wire
     allowlist -- the ONLY function that may turn them into a `survey` wire
@@ -133,8 +139,11 @@ def survey_payload(
     must not be able to change which question the interviewer is shown by
     changing a list's order."""
     ordered = sorted(survey, key=lambda item: item.order)
+    # A skipped question is passed over like an asked one, but it is counted
+    # apart and never as asked: asked wins when a question is both, because
+    # the interviewer did put it after all.
     next_item: "Optional[SurveyItem]" = next(
-        (item for item in ordered if item.id not in asked), None
+        (item for item in ordered if item.id not in asked and item.id not in skipped), None
     )
     # Counted against the survey's OWN ids, never `len(asked)`: coverage state
     # is replayed from the durable record and can name a question a later
@@ -149,6 +158,7 @@ def survey_payload(
         "next_question_order": next_item.order if next_item is not None else None,
         "asked_count": asked_count,
         "total_count": len(ordered),
+        "skipped_count": sum(1 for item in ordered if item.id in skipped and item.id not in asked),
     }
 
 
@@ -283,14 +293,15 @@ class ConnectionHub:
         await self._broadcast_payload(suggestion_payload(ranked, max_shown=max_shown))
 
     async def broadcast_survey(
-        self, survey: "Sequence[SurveyItem]", *, asked: "AbstractSet[str]"
+        self, survey: "Sequence[SurveyItem]", *, asked: "AbstractSet[str]",
+        skipped: "AbstractSet[str]" = frozenset(),
     ) -> None:
         """Fans the next-question state out to every active connection -- the
         same per-connection isolation as every other broadcast here. Sent
         unconditionally, including when the survey is exhausted or empty: see
         `survey_payload()`'s docstring for why this one has no
         callers-decide-whether rule."""
-        await self._broadcast_payload(survey_payload(survey, asked=asked))
+        await self._broadcast_payload(survey_payload(survey, asked=asked, skipped=skipped))
 
     async def _broadcast_payload(self, payload: dict) -> None:
         """Fans one JSON-able payload out to every active connection. Each

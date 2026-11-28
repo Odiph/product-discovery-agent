@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from app.coach import coverage_report, prep_load
+from app.coach.skips import skipped_question_ids
 from app.coach.context import load_survey
 from app.session.reader import read_session
 
@@ -67,13 +68,17 @@ def _survey(context_dir: Path) -> tuple:
         return ()
 
 
-def _read_sessions(sessions_root: Path) -> "tuple[dict[str, tuple[str, ...]], list[str]]":
-    """(live session -> the question ids it recorded, the readable sessions
-    with no live record). An unreadable session is skipped, never fatal."""
+def _read_sessions(
+    sessions_root: Path,
+) -> "tuple[dict[str, tuple[str, ...]], list[str], dict[str, tuple[str, ...]]]":
+    """(live session -> the question ids it recorded as asked, the readable
+    sessions with no live record, live session -> the ids the operator
+    skipped). An unreadable session is skipped, never fatal."""
     live: "dict[str, tuple[str, ...]]" = {}
     other: "list[str]" = []
+    skipped: "dict[str, tuple[str, ...]]" = {}
     if not sessions_root.is_dir():
-        return live, other
+        return live, other, skipped
     for session_dir in sorted(sessions_root.iterdir()):
         if not session_dir.is_dir():
             continue
@@ -85,10 +90,12 @@ def _read_sessions(sessions_root: Path) -> "tuple[dict[str, tuple[str, ...]], li
             continue
         meta = read.metadata if isinstance(read.metadata, dict) else {}
         if prep_load.coverage_tracked(meta):
-            live[session_dir.name] = coverage_report.asked_question_ids(read.records_of_kind("event"))
+            events = read.records_of_kind("event")
+            live[session_dir.name] = coverage_report.asked_question_ids(events)
+            skipped[session_dir.name] = skipped_question_ids(events)
         else:
             other.append(session_dir.name)
-    return live, other
+    return live, other, skipped
 
 
 def _reconstruct(paths: Any, survey: tuple, others: "list[str]"
@@ -117,9 +124,11 @@ def _reconstruct(paths: Any, survey: tuple, others: "list[str]"
     return sources, found, reading.note
 
 
-def _project(survey: tuple, live: dict, sources: dict, found: dict, note: str) -> "dict[str, Any]":
+def _project(survey: tuple, live: dict, sources: dict, found: dict, note: str,
+             skipped: "Optional[dict]" = None) -> "dict[str, Any]":
     per_session = {**{sid: tuple(ids) for sid, ids in found.items()}, **live}
-    standing = coverage_report.project_survey_standing(per_session, survey=survey)
+    standing = coverage_report.project_survey_standing(per_session, survey=survey,
+                                                       per_session_skipped=skipped)
     counts = {source: 0 for source in SOURCES}
     counts[LIVE] = len(live)
     for source in sources.values():
@@ -132,6 +141,14 @@ def _project(survey: tuple, live: dict, sources: dict, found: dict, note: str) -
         "never_asked": _items(standing.never_asked) if every_one_live else [],
         "not_found": _items(standing.never_asked),
         "times_asked": {qid: standing.times_asked(qid) for qid in standing.asked_in_sessions},
+        # How many survey questions were only ever skipped as answered: kept out
+        # of never_asked AND out of times_asked, so the page can say so.
+        # Asked anywhere wins (2026-11-28): a question skipped in one interview
+        # and asked in another was counted here as "skipped by you".
+        "skipped_somewhere": sum(
+            1 for item in survey
+            if item.id in standing.skipped_in_sessions and item.id not in standing.asked_in_sessions
+        ),
         "sources": counts,
         "reading_note": note,
     }
@@ -162,6 +179,8 @@ def _session(paths: Any, session_id: str, survey: tuple, source: str,
         "survey_source": coverage.survey_source,
         "source": source,
         "asked": _items(coverage.asked),
+        # Moved past by the operator as already answered: never asked, never unasked.
+        "skipped": _items(coverage.skipped),
         # Only a live record can say a question was not asked. A reconstructed
         # interview's remainder is "not found": check by hand.
         "unasked": _items(coverage.unasked) if live else [],
@@ -174,10 +193,10 @@ def _session(paths: Any, session_id: str, survey: tuple, source: str,
 def build(paths: Any, session_id: "Optional[str]") -> "dict[str, Any]":
     result: "dict[str, Any]" = {"session": None, "project": None, "error": None}
     survey = _survey(paths.context_dir)
-    live, others = _read_sessions(paths.sessions_root)
+    live, others, skipped = _read_sessions(paths.sessions_root)
     sources, found, note = _reconstruct(paths, survey, others)
     if survey:
-        result["project"] = _project(survey, live, sources, found, note)
+        result["project"] = _project(survey, live, sources, found, note, skipped)
     if session_id is None or not (paths.sessions_root / session_id).is_dir():
         return result
     if session_id in live or session_id not in sources:

@@ -15,7 +15,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional
 
 from app import config as config_mod
 from app import project_meta
@@ -33,7 +33,9 @@ class Check:
 
 
 def add_parser(subparsers) -> None:
-    subparsers.add_parser("setup", help="check this machine for a first run, then say what to try first")
+    parser = subparsers.add_parser("setup", help="check this machine for a first run, then say what to try first")
+    parser.add_argument("--no-shortcuts", action="store_true",
+                        help="do not add the Desktop and Start-menu icons for the overlay (Windows)")
 
 
 def checks(env: Mapping[str, str], *, python: "tuple[int, int]", in_venv: bool, seeded: bool,
@@ -66,18 +68,49 @@ def render(results: "tuple[Check, ...]", *, shipped: bool = True) -> "list[str]"
     if not shipped:
         return ["First-run check:", *lines, "", f"Start your own project: {own}"]
     seeded = results[-1].ok
-    first = (f"python -m app hub --project {DEMO_PROJECT} (the mock interviews are loaded; or "
-             f"python -m app missed --project {DEMO_PROJECT} --group model)" if seeded else
-             "python -m app demo --yes (12 mock interviews, already processed: no API call, no key)")
+    first = (f".venv\\Scripts\\python -m app hub --project {DEMO_PROJECT} (the mock interviews are loaded; or "
+             f".venv\\Scripts\\python -m app missed --project {DEMO_PROJECT} --group model)" if seeded else
+             ".venv\\Scripts\\python -m app demo --yes (12 mock interviews, already processed: no API call, no key)")
     return ["First-run check:", *lines, "", "Try it on the mock interviews:", f"  1. {first}",
             f"  2. Or start your own: {own}"]
 
 
-def run(args: argparse.Namespace, *, repo_root: "Optional[Path]" = None) -> int:
+def run(
+    args: argparse.Namespace,
+    *,
+    repo_root: "Optional[Path]" = None,
+    make_shortcuts: "Optional[Callable[[], list[Path]]]" = None,
+) -> int:
+    """`make_shortcuts` is passed by the live dispatch only (tests leave it
+    out and touch no real Desktop). It runs on Windows, unless
+    `--no-shortcuts`, and only when the launcher can actually start: the
+    right Python inside the project's venv. Missing keys or an unloaded demo
+    do not stop the overlay from opening, so they do not hold the icon back;
+    a missing venv does, and an icon that can only show the bat's venv error
+    would be worse than none."""
     config_mod.load_config()
     seeded = projects_mod.resolve(DEMO_PROJECT, repo_root=repo_root).node_dir.is_dir()
     shipped = project_meta.demo_shipped()
-    results = checks(os.environ, python=sys.version_info[:2], in_venv=sys.prefix != sys.base_prefix,
-                     seeded=seeded, shipped=shipped)
+    python = sys.version_info[:2]
+    in_venv = sys.prefix != sys.base_prefix
+    results = checks(os.environ, python=python, in_venv=in_venv, seeded=seeded, shipped=shipped)
     print("\n".join(render(results, shipped=shipped)))
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+    # The bat runs the repo's own .venv python and nothing else.
+    launcher_ready = (tuple(python) >= MIN_PYTHON and in_venv
+                      and (root / ".venv" / "Scripts" / "python.exe").is_file())
+    if (make_shortcuts is not None and os.name == "nt" and launcher_ready
+            and not getattr(args, "no_shortcuts", False)):
+        try:
+            created = make_shortcuts()
+        except Exception as exc:  # noqa: BLE001 -- an icon must never fail the first-run check
+            print("")
+            print(f"Could not add the desktop icons ({type(exc).__name__}). "
+                  "Try again with: python -m app shortcut")
+            created = []
+        if created:
+            print("")
+            for lnk in created:
+                print(f"Created: {lnk}")
+            print("Remove them with: python -m app shortcut --remove")
     return 0

@@ -46,6 +46,15 @@ from typing import Any, Callable, Optional
 
 from app.coach import corpus as coach_corpus_mod
 from app.coach.context import FACT_ID_PREFIX
+from app.coach.mode_events import (
+    EVENT_COACH_HIDDEN,
+    EVENT_COACH_MUTED,
+    EVENT_COACH_OFF,
+    EVENT_COACH_ON,
+    EVENT_COACH_UNMUTED,
+    EVENT_SUGGESTION_MUTED,
+)
+from app.coach.skips import EVENT_COVERAGE_SKIPPED, EVENT_COVERAGE_UNSKIPPED, skipped_question_ids
 from app.session import evidence_view
 from app.session.bleed import detect_bleed
 from app.session.reader import SessionReadResult, read_session
@@ -368,6 +377,42 @@ def _format_coverage_event_line(
     return f"> [{elapsed}] coverage: considered ({considered_text!r}) -- no survey item matched"
 
 
+_CAPTURE_HEALTH_WORDS = {
+    # `idle`: no real audio frames arrived, so silence was filled in -- on a
+    # microphone that is a device dropout, not a quiet room.
+    "idle": "dropped out (no audio arrived from the device for a few seconds)",
+    "recovered": "came back",
+}
+
+
+def _format_operator_event_line(record: "dict[str, Any]", *, elapsed: str) -> "Optional[str]":
+    """The operator's own live actions (2026-11-25), in plain words. `None` for
+    any other event, which keeps its generic line."""
+    event = record.get("event")
+    detail = record.get("detail") or {}
+    # `at_start` (2026-11-28): the mode the recording began in, from the
+    # overlay's remembered choice -- not something the operator did mid-call.
+    started = " (as you last left it)" if detail.get("at_start") else None
+    if event == EVENT_COACH_MUTED:
+        return f"> [{elapsed}] coach started muted{started}" if started else f"> [{elapsed}] coach muted by you"
+    if event == EVENT_COACH_UNMUTED:
+        return f"> [{elapsed}] coach unmuted by you"
+    if event == EVENT_COACH_OFF:
+        return f"> [{elapsed}] coach started off{started}" if started else f"> [{elapsed}] coach off by you"
+    if event == EVENT_COACH_ON:
+        if detail.get("resumed"):
+            return f"> [{elapsed}] coach back on (the session resumed)"
+        target = "muted" if detail.get("to") == "muted" else "on"
+        return f"> [{elapsed}] coach back {target} ({int(detail.get('triggers_skipped') or 0)} turns not coached)"
+    if event == EVENT_COACH_HIDDEN:
+        return f"> [{elapsed}] coach card hidden by you"
+    if event == EVENT_COVERAGE_SKIPPED:
+        return f"> [{elapsed}] question {detail.get('question_id')!r} skipped by you"
+    if event == EVENT_COVERAGE_UNSKIPPED:
+        return f"> [{elapsed}] skip undone: {detail.get('question_id')!r}"
+    return None
+
+
 def _format_grounding_lines(
     record: dict[str, Any], *, fact_lookup: "dict[str, Any]", fact_note: "Optional[str]"
 ) -> "list[str]":
@@ -456,7 +501,18 @@ def _format_suggestion_block(
     can self-report grounding or a proposal even when it was never vetted."""
     shown = record.get("shown")
     band = record.get("band")
-    status = "SHOWN" if shown else ("DROPPED" if band is not None else "DROPPED, not vetted -- critique failed")
+    withheld = record.get("withheld")
+    if shown:
+        status = "SHOWN"
+    elif withheld == "muted":
+        # The operator's mute, not the critic: it would have been shown.
+        status = "WITHHELD -- coach muted"
+    elif withheld == "coach-off":
+        # Off while generate ran: never vetted. Off while the critic ran: it
+        # was vetted (it has a band) and then held back.
+        status = "WITHHELD -- coach switched off" if band is not None else "not vetted -- coach switched off"
+    else:
+        status = "DROPPED" if band is not None else "DROPPED, not vetted -- critique failed"
     move = record.get("move")
     band_label = band if band is not None else "no verdict"
     lines = [f'> [{elapsed}] suggestion ({status}) [{move}/{band_label}]: "{record["text"]}"']
@@ -533,6 +589,14 @@ def _render_timeline(
                     segment_text_by_seq=segment_text_by_seq,
                 )
             )
+        elif kind == "event" and _format_operator_event_line(record, elapsed=elapsed) is not None:
+            lines.append(_format_operator_event_line(record, elapsed=elapsed))
+        elif kind == "event" and record.get("event") in _CAPTURE_HEALTH_WORDS:
+            # The capture supervisor's idle/recovered pair, in words: these
+            # land in the transcript people share, and a raw dict read as a
+            # debug dump (release review, 2026-11-28).
+            who = record.get("speaker") or "the"
+            lines.append(f"> [{elapsed}] {who} audio {_CAPTURE_HEALTH_WORDS[record['event']]}")
         else:
             event_speaker = record.get("speaker")
             label = f" ({event_speaker})" if event_speaker else ""
@@ -581,8 +645,40 @@ def _render_coaching_summary_section(result: SessionReadResult) -> "list[str]":
     lines.append(f"- Cycles completed: {len(cycle_trigger_seqs)}")
     lines.append(f"- Suggestions shown: {shown_count}")
     dropped_breakdown = ", ".join(f"{field}={count}" for field, count in dropped_by_rule.items())
-    lines.append(f"- Candidates dropped: {len(dropped)} ({dropped_breakdown})")
+    # Withheld while muted: counted from the pipeline's own `would_show`
+    # events, so only suggestions that would really have reached the screen
+    # are taken out of "dropped". Critic drops made during a mute stay drops.
+    #
+    # Since 2026-11-28 each such suggestion carries its own `withheld` reason
+    # (switched-off-mid-cycle ones too, which `would_show` never counted); a
+    # session written before that falls back to the events.
+    marked = sum(1 for r in suggestions if r.get("withheld"))
+    if marked:
+        withheld = marked
+    else:
+        withheld = sum(
+            int((r.get("detail") or {}).get("would_show") or 0)
+            for r in result.records_of_kind("event") if r.get("event") == EVENT_SUGGESTION_MUTED
+        )
+    lines.append(f"- Candidates dropped: {len(dropped) - withheld} ({dropped_breakdown})")
     lines.append(f"- Coverage: {asked_count} asked, {considered_count} considered with no match")
+    if result.metadata.get("coach_was_off"):
+        # The script tracker pauses with the coach (2026-11-28): this count is
+        # a floor, not the whole call.
+        lines.append("  (questions you asked were not tracked while the coach was off; "
+                     "`coverage` can read them from the transcript)")
+    # The operator's live controls (2026-11-25). Printed only when used, so a
+    # session without them renders exactly as before.
+    if withheld:
+        lines.append(f"- Withheld while the coach was muted or off: {withheld}")
+    # Asked wins: a skipped question the interviewer later put is counted once,
+    # in the asked line above, never also here.
+    asked_ids = {
+        (r.get("detail") or {}).get("question_id") for r in events if r.get("event") == EVENT_COVERAGE_ASKED
+    }
+    skipped_count = sum(1 for qid in skipped_question_ids(result.records) if qid not in asked_ids)
+    if skipped_count:
+        lines.append(f"- Skipped by you: {skipped_count}")
 
     # 06-03-PLAN.md §H4 (GC-02, GC-05): computed from the durably-recorded
     # `grounding_ids`/`proposed_state` fields directly -- never from the
