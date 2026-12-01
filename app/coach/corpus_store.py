@@ -82,7 +82,10 @@ def _load_existing_facts_or_empty(context_dir: "Path | str") -> "tuple[Fact, ...
     path = Path(context_dir) / FACTS_FILENAME
     if not path.is_file():
         return ()
-    return load_facts(context_dir, sessions_root=None)
+    # Every row, hidden or not: this read is what the whole file is rewritten
+    # from, and a hidden session's facts are paid output kept on disk until
+    # that session is re-extracted (`app/session/fact_visibility.py`).
+    return load_facts(context_dir, sessions_root=None, include_hidden=True)
 
 
 def preflight_check_corpus_parses(context_dir: "Path | str") -> None:

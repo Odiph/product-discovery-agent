@@ -55,12 +55,17 @@
       note.textContent = "This interview has no live coverage record (imported, or the coach was off), and none "
         + "of your turns matched a survey question by words, so which survey questions it asked is not known: "
         + "check it by hand. python -m app coverage has the model read it.";
+      // A coach-off session's live skips are still known (issue #28).
+      listed(host, "Skipped by you (answered already)", session.skipped || [], "skipped");
       return;
     }
     note.textContent = session.asked.length + " of " + session.total
       + " survey questions were found in this interview, " + READ_FROM[session.source];
     host.appendChild(el("p", "flag", NO_LIVE));
     listed(host, "Asked", session.asked, "asked");
+    // Skipped live while the coach was off (issue #28): neither asked nor
+    // "not found", so without this line they would vanish from the page.
+    listed(host, "Skipped by you (answered already)", session.skipped || [], "skipped");
     listed(host, "Not found (check by hand)", session.not_found, "not-found");
   }
 

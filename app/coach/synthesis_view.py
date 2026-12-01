@@ -169,7 +169,7 @@ def view(result: t.Synthesis, refs: Sequence[Any], hypotheses: Sequence[Any]) ->
 def load_fresh(context_dir: Path, refs: Sequence[Any], hypotheses: Sequence[Any]) -> store.CacheState:
     """The cache state for these claims, hypotheses and the node's outcome. Never calls a model."""
     items = syn.claim_items(refs)
-    model = reasoning_client.resolve_judge_model(context_dir)
+    model = reasoning_client.resolve_synthesize_model(context_dir)
     outcome = syn.outcome_input(ost_mod.read_outcome(context_dir))
     return store.load(context_dir, items, syn.hypothesis_lines(hypotheses), model, outcome)
 
@@ -211,16 +211,16 @@ def _stale(context_dir: Path, project: str, refs: Sequence[Any], hypotheses: Seq
     """What a stale cache still offers: its last tree over the claims that
     survive, how many citations that cost, and the interviews new since."""
     items = syn.claim_items(refs)
-    model = reasoning_client.resolve_judge_model(context_dir)
+    model = reasoning_client.resolve_synthesize_model(context_dir)
     outcome = syn.outcome_input(ost_mod.read_outcome(context_dir))
     last = store.load_last(context_dir, items, syn.hypothesis_lines(hypotheses), model, outcome)
     extra: "dict[str, Any]" = {"last_tree": None, "last_tree_dropped": 0, "last_tree_removed_nodes": 0,
-                               "new_sessions": None,
+                               "new_sessions": None, "made_by": None, "synthesize_model": model,
                                "agent_command": f"/discovery:synthesize {project}".rstrip(),
                                "agent_prompt": agent_prompt(project)}
     if last is not None:
         result, drops, stored = last
-        extra.update(last_tree={"key": result.key, **view(result, refs, hypotheses)},
+        extra.update(last_tree={"key": result.key, **view(result, refs, hypotheses)}, made_by=result.model,
                      last_tree_dropped=sum(d.rule == t.DROP_UNKNOWN_CLAIM for d in drops),
                      last_tree_removed_nodes=sum(d.rule in _NODE_REMOVING for d in drops))
         if stored is not None:

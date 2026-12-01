@@ -95,6 +95,10 @@ def _read_sessions(
             skipped[session_dir.name] = skipped_question_ids(events)
         else:
             other.append(session_dir.name)
+            if prep_load.partly_tracked(meta):
+                # Coach off for a stretch (2026-11-30): its skips are still the
+                # operator's own record; its asks come through the reading.
+                skipped[session_dir.name] = skipped_question_ids(read.records_of_kind("event"))
     return live, other, skipped
 
 
@@ -155,7 +159,8 @@ def _project(survey: tuple, live: dict, sources: dict, found: dict, note: str,
 
 
 def _session(paths: Any, session_id: str, survey: tuple, source: str,
-             found: "Optional[list[str]]") -> "tuple[Optional[dict[str, Any]], Optional[str]]":
+             found: "Optional[list[str]]", skipped: "Sequence[str]" = ()
+             ) -> "tuple[Optional[dict[str, Any]], Optional[str]]":
     """(the session payload, an error). `found` is None for a live session."""
     try:
         read = read_session(paths.sessions_root / session_id)
@@ -167,7 +172,8 @@ def _session(paths: Any, session_id: str, survey: tuple, source: str,
             coverage = coverage_report.coverage_for_session(read.records, session_survey=snapshot,
                                                             project_survey=survey)
         else:
-            coverage = coverage_report.coverage_from_ids(found, session_survey=snapshot, project_survey=survey)
+            coverage = coverage_report.coverage_from_ids(found, session_survey=snapshot, project_survey=survey,
+                                                         skipped_ids=skipped)
     except Exception as exc:  # noqa: BLE001 -- a stored survey that no longer parses
         return None, f"{type(exc).__name__}: {exc}"
     live = found is None
@@ -204,5 +210,5 @@ def build(paths: Any, session_id: "Optional[str]") -> "dict[str, Any]":
         result["session"], result["error"] = _session(paths, session_id, survey, LIVE, None)
     else:
         result["session"], result["error"] = _session(paths, session_id, survey, sources[session_id],
-                                                      found[session_id])
+                                                      found[session_id], skipped.get(session_id, ()))
     return result

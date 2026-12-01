@@ -39,6 +39,10 @@ DEFAULT_RETAIN_AUDIO = False
 
 # --- plan 02-02: supervisor / keep-alive / device-watch knobs ------------------------
 DEFAULT_KEEPALIVE_ENABLED = True
+# The device follower (2026-11-30, device-follow engine): each capture side
+# follows the device the call is using, not the PortAudio default.
+# `APP_FOLLOW_DEVICES=0` is today's behaviour exactly (the escape hatch).
+DEFAULT_FOLLOW_DEVICES = True
 DEFAULT_SUPERVISOR_POLL_INTERVAL_S = 0.5
 DEFAULT_LAG_QUEUE_FRACTION = 0.5  # queue_depth / maxsize beyond this -> "lagging"
 DEFAULT_DEVICE_POLL_INTERVAL_S = 2.0
@@ -86,7 +90,16 @@ DEFAULT_CONTEXT_DIR = "context"
 # separate app instance, bound to the loopback address only, like the live view.
 # Never shared -- pinned only so re-running `python -m app author` prints a
 # stable, memorable URL.
-DEFAULT_AUTHOR_PORT = 8766
+#
+# 2026-11-30 (issue #28): `author`, `hub` and `console` all used to bind this
+# one port, so the survey could not be open in the authoring page while the
+# hub was open. Each page now has its OWN pinned port, still never auto-chosen
+# (a silently different port desynchronizes the printed URL, as above). The
+# hub keeps 8766, the address it has always printed and the one people keep
+# open; the authoring page and the console move.
+DEFAULT_HUB_PORT = 8766
+DEFAULT_AUTHOR_PORT = 8767
+DEFAULT_CONSOLE_PORT = 8768
 
 # --- plan 04-02: the generate/critic pipeline (D1-D9) --------------------------------
 # Each stage's OWN explicit per-call timeout (D1/D2). With `max_retries=0` at the
@@ -224,6 +237,7 @@ class AppConfig:
     idle_threshold_s: float
     sessions_root: Path
     keepalive_enabled: bool
+    follow_devices: bool
     supervisor_poll_interval_s: float
     lag_queue_fraction: float
     device_poll_interval_s: float
@@ -251,6 +265,8 @@ class AppConfig:
     coach_extract_timeout_s: float
     coach_extract_max_tokens: int
     author_port: int
+    hub_port: int
+    console_port: int
     app_port: int
     open_browser: bool
     heartbeat_interval_ms: int
@@ -285,6 +301,7 @@ def load_config(*, engine_override: Optional[str] = None) -> AppConfig:
         idle_threshold_s=float(os.environ.get("APP_IDLE_THRESHOLD_S", DEFAULT_IDLE_THRESHOLD_S)),
         sessions_root=Path(os.environ.get("APP_SESSIONS_ROOT", DEFAULT_SESSIONS_ROOT)),
         keepalive_enabled=_bool_env("APP_KEEPALIVE_ENABLED", DEFAULT_KEEPALIVE_ENABLED),
+        follow_devices=_bool_env("APP_FOLLOW_DEVICES", DEFAULT_FOLLOW_DEVICES),
         supervisor_poll_interval_s=float(
             os.environ.get("APP_SUPERVISOR_POLL_INTERVAL_S", DEFAULT_SUPERVISOR_POLL_INTERVAL_S)
         ),
@@ -358,6 +375,8 @@ def load_config(*, engine_override: Optional[str] = None) -> AppConfig:
             os.environ.get("APP_COACH_EXTRACT_MAX_TOKENS", DEFAULT_COACH_EXTRACT_MAX_TOKENS)
         ),
         author_port=int(os.environ.get("APP_AUTHOR_PORT", DEFAULT_AUTHOR_PORT)),
+        hub_port=int(os.environ.get("APP_HUB_PORT", DEFAULT_HUB_PORT)),
+        console_port=int(os.environ.get("APP_CONSOLE_PORT", DEFAULT_CONSOLE_PORT)),
         app_port=int(os.environ.get("APP_PORT", DEFAULT_APP_PORT)),
         open_browser=_bool_env("APP_OPEN_BROWSER", DEFAULT_OPEN_BROWSER),
         heartbeat_interval_ms=int(

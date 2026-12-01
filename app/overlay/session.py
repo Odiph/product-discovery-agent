@@ -44,7 +44,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from app.control import COMMAND_MIC_OFF, COMMAND_MIC_ON, parse_coach_state, parse_microphone_state
+from app.control import (
+    COMMAND_MIC_OFF,
+    COMMAND_MIC_ON,
+    DEVICE_STATE_PREFIX,
+    parse_coach_refusal,
+    parse_coach_report,
+    parse_device_state,
+    parse_microphone_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +102,8 @@ TOKEN_WAIT_TIMEOUT_S = 45.0
 class SessionEvent:
     """One thing the window needs to know. `kind` is `wire` (a broadcast
     message from the interview), `microphone` (the device state the interview
-    ACTUALLY reached, read off its stdout), `started`, `failed`, or `exited`.
+    ACTUALLY reached, read off its stdout), `device` (the device follower's
+    per-side state), `started`, `failed`, or `exited`.
 
     `microphone` is deliberately its own kind rather than a `wire` payload: it
     did not come off the WebSocket, and the phone never sees it. Folding it in
@@ -320,10 +329,28 @@ class InterviewSession:
                 )
                 continue
             # The coach mode the interview actually reached, for the same
-            # reason as the microphone state above.
-            coach_mode = parse_coach_state(line)
-            if coach_mode is not None:
-                self._events.put(SessionEvent(kind="coach", payload={"mode": coach_mode}))
+            # reason as the microphone state above. With it, whether the
+            # operator may still mark the question asked by hand.
+            coach_report = parse_coach_report(line)
+            if coach_report is not None:
+                coach_mode, hand_mark = coach_report
+                payload = {"mode": coach_mode, "hand_mark": hand_mark}
+                # A refused `asked ›` says why (2026-11-30); only then the key.
+                refused = parse_coach_refusal(line)
+                if refused is not None:
+                    payload["refused"] = refused
+                self._events.put(SessionEvent(kind="coach", payload=payload))
+                continue
+            # The device follower's per-side state (2026-11-30). Parsed at any
+            # time, like the reports above: it can print before the session
+            # path and the join token are known.
+            device_report = parse_device_state(line)
+            if device_report is not None:
+                self._events.put(SessionEvent(kind="device", payload=device_report))
+                continue
+            if line.startswith(DEVICE_STATE_PREFIX):
+                # Names devices: logged as a fact, never with its content.
+                logger.info("interview: an unrecognised device-state line arrived")
                 continue
             logger.info("interview: %s", scrub_for_log(line))
             if line.startswith("ERROR:"):

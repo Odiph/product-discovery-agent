@@ -9,7 +9,10 @@ leaves is rows keyed by `session_id` in `facts.json`, `rejections.json` and
 `demotions.json`. A session with a row in any of them was extracted. A session
 whose extraction produced nothing at all -- no fact, no rejection, no
 demotion -- is indistinguishable from one never run, and `--all` will offer it
-again. That costs one call; inventing a marker would be a second record of the
+again. So is a session whose rows are hidden (`app/session/fact_visibility.py`):
+its speakers were unconfirmed or re-confirmed with other roles, so its facts
+no longer fit its transcript, and `--all` offers it (an unconfirmed one is
+then skipped with the reason). That costs one call; inventing a marker would be a second record of the
 same fact that could disagree with the first.
 
 **The estimate is tokens, not money.** The request a session would send is
@@ -24,7 +27,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
 from app.coach import corpus as coach_corpus
 from app.coach import corpus_store as coach_corpus_store
@@ -33,6 +36,7 @@ from app.coach import reasoning_client, token_estimate
 from app.coach import rejection_store as coach_rejection_store
 from app.coach.extract import assemble_extract_request
 from app.session import evidence as evidence_mod
+from app.session import fact_visibility
 from app.session.reader import MalformedRecordError, list_session_ids, read_session
 from app.session.store import SegmentRecord
 
@@ -46,11 +50,13 @@ class _Skip(Exception):
 
 
 def extracted_session_ids(context_dir: Path) -> "set[str]":
-    """Every session with a row in the corpus or either extraction log.
-    Raises `CorpusValidationError` for a corpus that does not parse --
-    `extract` would refuse to run over it anyway."""
+    """Every session with a row in the corpus or either extraction log,
+    hidden rows included. Raises `CorpusValidationError` for a corpus that
+    does not parse -- `extract` would refuse to run over it anyway."""
     ids: "set[str]" = set(coach_corpus_store.session_ids_with_facts(context_dir))
-    for row in coach_rejection_store.load_rejections(context_dir) + coach_demotion_store.load_demotions(context_dir):
+    rows = (coach_rejection_store.load_rejections(context_dir, include_hidden=True)
+            + coach_demotion_store.load_demotions(context_dir, include_hidden=True))
+    for row in rows:
         if isinstance(row.get("session_id"), str):
             ids.add(row["session_id"])
     return ids
@@ -87,9 +93,15 @@ def _estimate_tokens(segments, hypotheses, *, max_tokens: int) -> int:
     return token_estimate.estimate(request)
 
 
-def run(args: argparse.Namespace, cfg, extract_session: Callable[..., str]) -> int:
+def run(args: argparse.Namespace, cfg, extract_session: Callable[..., str],
+        after: "Optional[Callable[[], None]]" = None) -> int:
+    """`after` runs once at the end when at least one interview was extracted
+    (`main` passes the `Next: synthesize` line)."""
     try:
-        done = set() if args.force else extracted_session_ids(cfg.context_dir)
+        # A session whose facts are hidden (its speakers were unconfirmed, or
+        # re-confirmed with other roles) is not done: no reader sees them.
+        extracted = set() if args.force else extracted_session_ids(cfg.context_dir)
+        done = extracted - set(fact_visibility.hidden_sessions(cfg.sessions_root, extracted))
         hypotheses = coach_corpus.load_hypotheses(cfg.context_dir, missing_ok=True)
     except coach_corpus.CorpusValidationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -147,6 +159,9 @@ def run(args: argparse.Namespace, cfg, extract_session: Callable[..., str]) -> i
     counts = {name: sum(1 for _, o in outcomes if o == name) for name in (OK, REJECTIONS, FAILED)}
     print(f"  {counts[OK] + counts[REJECTIONS]} extracted ({counts[REJECTIONS]} with rejections), "
           f"{counts[FAILED]} failed")
+    if after is not None and counts[OK] + counts[REJECTIONS]:
+        print()
+        after()
     # The single command's rule, kept: a run that deleted a fact is worth a
     # nonzero exit too, not only one that never reached the vendor.
     return 1 if counts[FAILED] or counts[REJECTIONS] else 0

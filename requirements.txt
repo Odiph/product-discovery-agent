@@ -81,3 +81,16 @@ av==18.0.0
 # Pillow, which it draws with and which reads the .ico, is its own declared
 # dependency and is not pinned separately (gate three).
 pystray==0.19.5
+
+# Following the system's recording devices (2026-11-30, the device-follow
+# spike): Windows Core Audio from Python, for the notification client that
+# tells us a default device changed or a headset connected, and for the
+# per-endpoint audio sessions. pycaw: PyPI-resident, MIT,
+# github.com/AndreMiras/pycaw, maintained (releases 2025-10-23, then 2026-09-21
+# to 2026-09-27); depends on comtypes and psutil, both pulled in. comtypes:
+# PyPI-resident, MIT, github.com/enthought/comtypes (the long-standing ctypes
+# COM bridge, 1.5.0 released 2026-11-09). pip-audit clean 2026-11-30. psutil
+# (BSD-3-Clause, github.com/giampaolo/psutil) arrives as pycaw's own declared
+# dependency and is not pinned separately (gate three). Pinned exactly.
+pycaw==20260927
+comtypes==1.5.0

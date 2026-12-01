@@ -87,11 +87,18 @@ def read_view(session_dir: Path) -> SessionReadResult:
     return view_from(Path(session_dir), read_session(Path(session_dir)))
 
 
-def view_from(session_dir: Path, live: SessionReadResult) -> SessionReadResult:
+def view_from(session_dir: Path, live: SessionReadResult, *, include_unconfirmed: bool = False) -> SessionReadResult:
     """The view, from a live read the caller already holds (render also needs
     the live records: latency is a property of the live run, and the
-    confirmed pass stores none)."""
+    confirmed pass stores none).
+
+    `include_unconfirmed` is for `render` alone: an imported recording whose
+    speakers are not confirmed yet shows its file-pass turns (under the
+    banner render puts above them) instead of nothing. Every other reader
+    leaves it off, so unconfirmed roles never reach the hub or a fact."""
     filename = ev.transcript_filename_for(live.metadata)
+    if filename == TRANSCRIPT_FILENAME and include_unconfirmed:
+        filename = ev.unconfirmed_transcript_filename_for(live.metadata) or filename
     if filename == TRANSCRIPT_FILENAME:
         return live
     confirmed = read_session(Path(session_dir), transcript_filename=filename)

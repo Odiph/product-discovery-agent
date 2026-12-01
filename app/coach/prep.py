@@ -134,7 +134,10 @@ def item_proposals(
         eligible = [s for s, ids in guides.items()
                     if s not in untracked and (ids is None or item.id in ids)]
         times = len([s for s in asked_in.get(item.id, ()) if s in eligible])
-        skips = len([s for s in skipped_in.get(item.id, ()) if s in eligible])
+        # Asked wins, per interview: a coach-off session's skip that its
+        # transcript reading later found asked is one ask, never also a skip.
+        asked_here = set(asked_in.get(item.id, ()))
+        skips = len([s for s in skipped_in.get(item.id, ()) if s in eligible and s not in asked_here])
         skipped_note = f", skipped as answered in {skips}" if skips else ""
         rebuilt = sum(1 for s in eligible if s in reconstructed)
         by_model = sum(1 for s in eligible if s in read_by_model)

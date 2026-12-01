@@ -43,7 +43,8 @@ DESCRIPTION = (
     "carries 'last_tree', the previous tree over the claims that still exist: it is OUT OF DATE, never "
     "the current tree. With it come 'last_tree_dropped' (cited claims that are gone), "
     "'last_tree_removed_nodes' (nodes left with no evidence and removed), 'new_sessions' (interviews "
-    "since it was built; null when unknown), 'agent_command' and 'agent_prompt' (what to ask an agent "
+    "since it was built; null when unknown), 'made_by' and 'synthesize_model' (the model that built it and "
+    "the one a rebuild would use), 'agent_command' and 'agent_prompt' (what to ask an agent "
     "to rebuild it). Mock projects carry 'mock_label'. "
     "Read-only: this tool never calls a model."
 )

@@ -119,7 +119,8 @@ def load(context_dir: Path, items: "Sequence[t.ClaimItem]", hypotheses: "Sequenc
         return CacheState(status, reason=reason)
     made_with = payload.get("model")
     if made_with != model:
-        return CacheState(STALE, reason=f"it was made by {made_with!r}, and the judge model is now {model!r}")
+        return CacheState(STALE, reason=f"it was made by {made_with!r}, and the synthesize model is now "
+                                        f"{model!r}")
     if payload.get("key") != syn.input_key(items, hypotheses, model, outcome):
         return CacheState(STALE, reason="the claims, the hypotheses, the outcome or the instructions changed "
                                         "since it was made")
@@ -138,8 +139,9 @@ def load_last(context_dir: Path, items: "Sequence[t.ClaimItem]", hypotheses: "Se
               ) -> "Optional[tuple[t.Synthesis, tuple[t.Drop, ...], Optional[tuple[str, ...]]]]":
     """The stored tree, fresh or stale, with every citation to a claim that
     is gone dropped (and counted) rather than refused; plus the interviews it
-    was built from (None for a cache written before they were recorded).
-    None when there is no readable tree. Never raises."""
+    was built from (None for a cache written before they were recorded, or
+    recording none, as `built_from` reads it). None when there is no readable
+    tree. Never raises."""
     payload, _status, _reason = json_cache.read(Path(context_dir) / CACHE_FILENAME, FORMAT_VERSION, "synthesis")
     if payload is None:
         return None
@@ -151,11 +153,22 @@ def load_last(context_dir: Path, items: "Sequence[t.ClaimItem]", hypotheses: "Se
                                                  model=str(payload.get("model") or model),
                                                  key=str(payload["key"]))
         stored = payload.get("sessions")
-        sessions = (tuple(sorted({s for s in stored if isinstance(s, str)}))
+        sessions = (tuple(sorted({s for s in stored if isinstance(s, str)})) or None
                     if isinstance(stored, list) else None)
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
     return result, drops, sessions
+
+
+def built_from(context_dir: Path) -> "Optional[tuple[str, ...]]":
+    """The interviews the stored tree was built from, fresh or stale; None
+    when there is no readable tree, or it predates the record (or records
+    none: a tree is never built from no interview). Never raises."""
+    payload, _status, _reason = json_cache.read(Path(context_dir) / CACHE_FILENAME, FORMAT_VERSION, "synthesis")
+    stored = payload.get("sessions") if isinstance(payload, dict) else None
+    if not isinstance(stored, list):
+        return None
+    return tuple(sorted({s for s in stored if isinstance(s, str)})) or None
 
 
 def previous(context_dir: Path) -> Optional[t.PriorTree]:

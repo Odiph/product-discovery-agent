@@ -65,6 +65,32 @@ EVENT_COVERAGE_QUEUE_DROP = "coverage-queue-drop"
 EVENT_COVERAGE_FAILED = "coverage-failed"
 EVENT_REASONING_FAILURE = "reasoning-timeout"
 
+# A `coverage-asked` the OPERATOR wrote, by hand, while the coach was off
+# (2026-11-30, issue #28), or just after it came back on while the tracker
+# still could not hear the interviewer (`app/coach/hand_mark.py`): the tracker
+# that would have heard the question was paused. Same event, so every reader that counts asks counts it; the detail
+# says nobody heard it, and it carries no `matched_seq` because no segment
+# was matched. Written by `record_asked_by_hand` below, never by the
+# detector: D-04 keeps the detector's public surface free of any write path.
+DETAIL_BY_HAND = "by_hand"
+
+
+def is_asked_by_hand(record: "dict[str, Any]") -> bool:
+    """Whether a record is a `coverage-asked` the operator marked by hand."""
+    return (
+        record.get("event") == EVENT_COVERAGE_ASKED
+        and bool((record.get("detail") or {}).get(DETAIL_BY_HAND))
+    )
+
+
+def record_asked_by_hand(store: SessionStore, question_id: str) -> None:
+    """Writes the operator's hand-marked ask. The caller validates the id."""
+    store.append_event(
+        event=EVENT_COVERAGE_ASKED,
+        speaker=SPEAKER_INTERVIEWER,
+        detail={"question_id": question_id, DETAIL_BY_HAND: True},
+    )
+
 _COVERAGE_TOOL_NAME = "report_coverage_match"
 
 _MATCH_SYSTEM_PROMPT = (
@@ -173,13 +199,21 @@ class CoverageDetector:
         timeout_s: float = 3.0,
         queue_maxsize: int = 16,
         on_change: Optional[Callable[[CoverageState], None]] = None,
+        also_asked: Callable[[], "frozenset[str]"] = frozenset,
     ) -> None:
+        """`also_asked` (2026-11-30, issue #28): the questions the operator
+        marked asked BY HAND (coach off or just back on). A READ only: they leave
+        the candidates this detector listens for, and never enter its state,
+        which stays written by this detector alone (D-04). Without it, a coach
+        turned back on kept listening for them, and a line referring back to
+        one could be matched to it instead of to the question being asked."""
         self._client = client
         self._store = store
         self._survey = tuple(survey)
         self._model = model
         self._timeout_s = timeout_s
         self._on_change = on_change
+        self._also_asked = also_asked
         self._queue: "queue.Queue[SegmentRecord]" = queue.Queue(maxsize=queue_maxsize)
         self._state_lock = threading.Lock()
         self._state = self._replay_state()
@@ -325,8 +359,9 @@ class CoverageDetector:
                 pass
 
     def _process(self, record: SegmentRecord) -> None:
+        by_hand = self._also_asked()
         with self._state_lock:
-            unasked = self._state.unasked_items(self._survey)
+            unasked = tuple(item for item in self._state.unasked_items(self._survey) if item.id not in by_hand)
         if not unasked:
             return
         try:

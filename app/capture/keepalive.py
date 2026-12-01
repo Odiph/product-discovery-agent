@@ -78,6 +78,17 @@ class KeepAliveStream:
                 pass
             self._stream = None
 
+    def move(self, pa, render_device: DeviceInfo) -> None:
+        """Re-homes the keep-alive on a NEW PyAudio instance and render
+        device (a PortAudio reload). Best-effort like `start()`: a failure
+        leaves `warning` set and never raises."""
+        self.stop()
+        self._pa = pa
+        self._device = render_device
+        self.opened = False
+        self.warning = None
+        self.start()
+
     def _run(self) -> None:
         silence = b"\x00" * (self._chunk_frames * self._channels * 2)
         while not self._stop_event.is_set():

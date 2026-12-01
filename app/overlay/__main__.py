@@ -118,8 +118,8 @@ def _start_ui(
 
     window = window_factory(
         on_record_pressed=lambda: controller.on_record_pressed(),
-        on_project_chosen=lambda p, loopback_only=False: controller.on_project_chosen(
-            p, loopback_only=loopback_only
+        on_project_chosen=lambda p, loopback_only=False, record_only=False: controller.on_project_chosen(
+            p, loopback_only=loopback_only, record_only=record_only
         ),
         on_stop_pressed=lambda: controller.on_stop_pressed(),
         on_mic_toggled=lambda: controller.on_mic_toggled(),
@@ -127,6 +127,7 @@ def _start_ui(
         on_coach_hide=lambda: controller.on_coach_hide(),
         on_skip=lambda: controller.on_skip(),
         on_undo_skip=lambda: controller.on_undo_skip(),
+        on_mark_asked=lambda: controller.on_mark_asked(),
         # Lambdas, all of them, because `controller` and `_close` are defined
         # BELOW: passing a bare name here raises UnboundLocalError.
         # With no tray there is nowhere to hide to: Escape quits instead.

@@ -24,6 +24,8 @@ import time
 from dataclasses import dataclass
 from typing import Literal, Optional
 
+import numpy as np
+
 from benchmark.audio import LivePCMResampler
 from app.capture.devices import DeviceInfo, DeviceOpenError, open_capture_stream
 from app.capture.levels import RecentLevel
@@ -53,6 +55,10 @@ class CaptureHealth:
     but it must be accurate now (phase_specification S5)."""
 
     last_real_audio_monotonic: Optional[float] = None
+    # Last REAL frame with any non-zero sample. 2026-08-17: a side delivered
+    # all-zero buffers all interview; "real" alone could not tell. Never reset
+    # on reopen -- the follower records when a switch happened.
+    last_nonzero_audio_monotonic: Optional[float] = None
     consecutive_synthesized_frames: int = 0
     dropped_frame_count: int = 0
     queue_depth: int = 0
@@ -87,12 +93,21 @@ class CaptureStream:
         # The live level probe. Read by the status poller to tell "this side
         # has gone silent because it is broken" apart from "this side has gone
         # silent because nobody is talking" -- see `app/session/feed_watch.py`.
+        # A fresh one per OPEN (start, reopen, resume), like the resampler:
+        # the device follower reads it as proof that a NEW device is hearing,
+        # and the last device's speech must not vouch for it (task 6).
         self._recent_level = RecentLevel()
         self._resampler = LivePCMResampler(target_rate=target_sample_rate)
         self._stream = None
+        # True while a PortAudio reload has the native stream closed. The
+        # pacing thread keeps running and keeps emitting synthesized frames.
+        self._suspended = False
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._dead_event = threading.Event()
+        # Why the capture thread stopped on its own, or `None` -- the
+        # exception's TYPE only, like every other failure this program records.
+        self._failure: Optional[str] = None
         self._stream_lock = threading.Lock()
         self._seq = 0
         self._native_frames_per_period = max(
@@ -107,13 +122,62 @@ class CaptureStream:
     def is_dead(self) -> bool:
         return self._dead_event.is_set()
 
-    def start(self) -> None:
-        self._stream = open_capture_stream(
+    @property
+    def is_suspended(self) -> bool:
+        return self._suspended
+
+    @property
+    def is_running(self) -> bool:
+        """True while a capture thread is alive and not marked dead -- the
+        capture's own answer to "does a PortAudio reload need to suspend and
+        resume me, or only hand me the new instance?"."""
+        thread = self._thread
+        return thread is not None and thread.is_alive() and not self.is_dead
+
+    @property
+    def failure(self) -> Optional[str]:
+        """The exception type that ended the capture thread, or `None` if it
+        has not died of one (a failed re-open marks a stream dead without one)."""
+        return self._failure
+
+    def start(self, device: Optional[DeviceInfo] = None) -> None:
+        """Opens the device and starts the capture thread. Called once at
+        session start and again for every "mic on" after a "mic off", so each
+        call must begin a NEW stream rather than resume the last one.
+
+        `device`, when given, is opened INSTEAD of the one this stream last
+        held: the operator's "mic on" after a capture failure resolves the
+        device afresh (`MicrophoneToggle`), because the last one is the device
+        that just failed. The stream adopts it only once it has OPENED, so a
+        failed attempt leaves the record of the last device untouched, like a
+        failed `reopen`."""
+        target = device if device is not None else self._device
+        native_frames = max(1, int(target.native_sample_rate * self._frame_ms / 1000))
+        stream = open_capture_stream(
             self._pyaudio_module,
             self._pa,
-            self._device,
-            frames_per_buffer=self._native_frames_per_period,
+            target,
+            frames_per_buffer=native_frames,
         )
+        with self._stream_lock:
+            self._stream = stream
+            self._device = target
+            self._native_frames_per_period = native_frames
+            self._suspended = False
+            # A fresh resampler per OPEN, never a reused one. `stop()` flushes
+            # the old one with `resample(None)`, which ENDS the PyAV filter
+            # graph's stream; the next `resample(frame)` on it raises EOFError.
+            # Reusing it is what killed the interviewer thread on "mic off"
+            # then "mic on" (2026-11-30): the toggle reported on, and the
+            # operator's side of the call was silent from then on. Phase
+            # continuity (S4) is a property of ONE open stream, and a stream
+            # that is never toggled still uses one resampler for its life.
+            self._resampler = LivePCMResampler(target_rate=self._target_sample_rate)
+            self._recent_level = RecentLevel()
+        # A stream that died is started again only on an explicit request
+        # (the operator's "mic on"), and that is a fresh attempt.
+        self._dead_event.clear()
+        self._failure = None
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._run, name=f"capture-{self._label or self._device.index}", daemon=True
@@ -122,6 +186,7 @@ class CaptureStream:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._suspended = False
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
@@ -131,7 +196,14 @@ class CaptureStream:
                 self._stream.close()
             finally:
                 self._stream = None
-        tail = self._resampler.flush()
+        try:
+            tail = self._resampler.flush()
+        except Exception as exc:  # noqa: BLE001 -- a thread that died mid-resample may leave it unusable
+            logger.warning(
+                "capture resampler flush failed speaker=%s error_type=%s",
+                self._label, type(exc).__name__,
+            )
+            tail = b""
         if tail:
             self._enqueue(CaptureFrame(seq=self._seq, pcm16=tail, kind="real", captured_monotonic=time.monotonic()))
             self._seq += 1
@@ -146,6 +218,10 @@ class CaptureStream:
         so a failed reopen leaves the prior stream reference untouched.
         Thread-safe against the capture thread's own frame-emission loop via
         `_stream_lock`."""
+        if self._suspended:
+            # Mid-reload the stored PyAudio is terminated or about to be; the
+            # reload's own `resume` is the only thing that may open a stream.
+            raise DeviceOpenError("capture is suspended for a reload")
         native_frames = max(1, int(new_device.native_sample_rate * self._frame_ms / 1000))
         new_stream = open_capture_stream(
             self._pyaudio_module, self._pa, new_device, frames_per_buffer=native_frames,
@@ -156,11 +232,67 @@ class CaptureStream:
             self._device = new_device
             self._native_frames_per_period = native_frames
             self._resampler = LivePCMResampler(target_rate=self._target_sample_rate)
+            self._recent_level = RecentLevel()
             self.health.consecutive_synthesized_frames = 0
         if old_stream is not None:
             try:
                 old_stream.stop_stream()
                 old_stream.close()
+            except Exception:  # noqa: BLE001 -- best-effort close of the superseded stream
+                pass
+
+    def adopt_pa(self, pa) -> None:
+        """Takes the PyAudio instance a reload built, WITHOUT opening anything.
+        A capture that is not running (the operator's mic is off) is not
+        resumed by a reload, but its next `start()` must open against the live
+        PortAudio, not the terminated one."""
+        with self._stream_lock:
+            self._pa = pa
+
+    def suspend(self) -> None:
+        """Closes the native stream so PortAudio can be terminated, while the
+        pacing thread keeps emitting synthesized frames on the SAME clock --
+        downstream audio-time accounting (S4/S6) must not see a gap. The
+        stream is taken out under the lock and closed outside it, so a frame
+        in flight never touches a closed stream."""
+        with self._stream_lock:
+            old_stream = self._stream
+            self._stream = None
+            self._suspended = True
+        if old_stream is not None:
+            try:
+                old_stream.stop_stream()
+                old_stream.close()
+            except Exception as exc:  # noqa: BLE001 -- the instance is about to be terminated anyway
+                logger.warning(
+                    "capture suspend close failed speaker=%s error_type=%s",
+                    self._label, type(exc).__name__,
+                )
+
+    def resume(self, pa, device: DeviceInfo) -> None:
+        """Opens `device` on the NEW PyAudio `pa` and ends the suspension.
+        Opens first and swaps under the lock, like `reopen`, so a failure
+        leaves the capture suspended (still pacing synthesized frames) and
+        raises DeviceOpenError for the caller to decide. A fresh resampler,
+        for the same reason as in `start()`."""
+        native_frames = max(1, int(device.native_sample_rate * self._frame_ms / 1000))
+        new_stream = open_capture_stream(
+            self._pyaudio_module, pa, device, frames_per_buffer=native_frames,
+        )
+        with self._stream_lock:
+            replaced = self._stream
+            self._pa = pa
+            self._stream = new_stream
+            self._device = device
+            self._native_frames_per_period = native_frames
+            self._resampler = LivePCMResampler(target_rate=self._target_sample_rate)
+            self._recent_level = RecentLevel()
+            self.health.consecutive_synthesized_frames = 0
+            self._suspended = False
+        if replaced is not None:
+            try:
+                replaced.stop_stream()
+                replaced.close()
             except Exception:  # noqa: BLE001 -- best-effort close of the superseded stream
                 pass
 
@@ -173,6 +305,23 @@ class CaptureStream:
         self._dead_event.set()
 
     def _run(self) -> None:
+        """The capture thread. An exception here used to end the thread with a
+        traceback on stderr and NOTHING else: `is_dead` stayed False, so the
+        status banner, the supervisor and the overlay's MIC ON all went on
+        describing a stream that no longer existed. Now it is caught, named,
+        and the stream is marked dead -- which the supervisor turns into a
+        durable `dead` event and the status poller into a failed status."""
+        try:
+            self._pace_frames()
+        except Exception as exc:  # noqa: BLE001 -- a dead thread must say so, not vanish
+            self._failure = type(exc).__name__
+            logger.error(
+                "capture thread stopped speaker=%s error_type=%s",
+                self._label, self._failure, exc_info=True,
+            )
+            self._dead_event.set()
+
+    def _pace_frames(self) -> None:
         period_s = self._frame_ms / 1000.0
         next_deadline = time.monotonic() + period_s
         while not self._stop_event.is_set() and not self._dead_event.is_set():
@@ -202,30 +351,42 @@ class CaptureStream:
             # stream instead of `synthesized`.
 
     def _emit_one_frame(self) -> None:
-        # Held only for the duration of one read+resample -- `reopen()` (S13,
-        # T1/T-02-13) swaps `_stream`/`_device`/`_resampler` under the same
-        # lock, so a device-change reopen can never race a frame in flight.
+        # The lock is held across the availability check AND the read, so
+        # `suspend()`/`reopen()` (which close or swap the native stream under
+        # the same lock) can never close a stream while a frame is reading
+        # it: in Python that is an IOError that kills the capture, natively
+        # PortAudio drops the GIL inside the read. The read only asks for
+        # frames already reported available, so the hold is bounded.
+        # Resampling happens OUTSIDE the lock.
         with self._stream_lock:
             stream = self._stream
             device = self._device
             resampler = self._resampler
+            level = self._recent_level
             native_frames = self._native_frames_per_period
-
-        available = stream.get_read_available()
-        now = time.monotonic()
-        if available >= native_frames:
-            raw = stream.read(native_frames, exception_on_overflow=False)
-            kind: FrameKind = "real"
+            # A suspended capture (PortAudio reload in progress) has no
+            # stream and touches no PortAudio object: it is a frame with
+            # nothing available.
+            available = stream.get_read_available() if stream is not None else 0
+            now = time.monotonic()
+            if stream is not None and available >= native_frames:
+                raw = stream.read(native_frames, exception_on_overflow=False)
+                kind: FrameKind = "real"
+            else:
+                raw = None
+                kind = "synthesized"
+        if kind == "real":
             self.health.last_real_audio_monotonic = now
             self.health.consecutive_synthesized_frames = 0
+            if np.frombuffer(raw, dtype=np.int16).any():
+                self.health.last_nonzero_audio_monotonic = now
             # Only REAL frames are measured. A synthesized frame is the
             # ABSENCE of audio, not a measurement of it, and pushing its zeros
             # would let a stream that has stopped delivering read as a quiet
             # room -- which is the one reading `feed_watch` treats as innocent.
-            self._recent_level.push(raw, at_s=now)
+            level.push(raw, at_s=now)
         else:
             raw = b"\x00" * (native_frames * device.channels * _SAMPLE_WIDTH_BYTES)
-            kind = "synthesized"
             self.health.consecutive_synthesized_frames += 1
 
         pcm16 = resampler.push(

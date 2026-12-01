@@ -162,6 +162,43 @@ def resolve_judge_model(context_dir: "Optional[Path]" = None) -> str:
     return os.environ.get("JUDGE_MODEL") or resolve_extract_model(context_dir)
 
 
+SYNTHESIZE_DEFAULT_MODEL = "claude-sonnet-5-5"
+"""`synthesize`'s default: one call per project, nobody waiting, so quality
+is cheap. The first real run (issue #30) had Haiku 4.5 produce structure the
+checks had to drop on 64 claims; the judge measurement above is the reason
+for this Sonnet. Undated on purpose: Sonnet 5.5 has no dated alias."""
+
+
+def resolve_synthesize_model(context_dir: "Optional[Path]" = None) -> str:
+    """`SYNTHESIZE_MODEL`: the model for `synthesize`, the one paid pass that
+    builds the opportunity solution tree.
+
+    In order: a node's pin ("synthesize", then "judge", then "extract", so a
+    demo pinned before this knob existed keeps its cached tree fresh), then
+    `SYNTHESIZE_MODEL`, then `SYNTHESIZE_DEFAULT_MODEL`. Only one thing can
+    stop that last step: `COACH_BASE_URL` naming another provider, which must
+    never receive a hard-coded Anthropic id (`resolve_extract_model`'s trap),
+    so there the judge chain decides (`JUDGE_MODEL`, `EXTRACT_MODEL`,
+    `COACH_MODEL`), as it did before this knob existed."""
+    pinned = _pin(context_dir, "synthesize") or _pin(context_dir, "judge")
+    if pinned:
+        return pinned
+    if _pin(context_dir, "extract"):
+        return resolve_extract_model(context_dir)
+    chosen = os.environ.get("SYNTHESIZE_MODEL")
+    if chosen:
+        return chosen
+    if os.environ.get("COACH_BASE_URL"):
+        return resolve_judge_model(context_dir)
+    return SYNTHESIZE_DEFAULT_MODEL
+
+
+def pins_synthesize_model(context_dir: "Optional[Path]") -> bool:
+    """True when a project pin, not `SYNTHESIZE_MODEL`, decides the synthesize
+    model (`resolve_synthesize_model` reads every pin before the variable)."""
+    return any(_pin(context_dir, name) for name in ("synthesize", "judge", "extract"))
+
+
 PIN_NOTE = "pinned by this project's project.json \"models\""
 
 
@@ -169,7 +206,7 @@ def pin_note(context_dir: "Optional[Path]") -> str:
     """Said wherever a node's pin chose the model: before the user pays, and
     when the call fails. A demo pin names a router-style id that a direct
     Anthropic key does not serve."""
-    if context_dir is None or not _pin(context_dir, "extract") and not _pin(context_dir, "judge"):
+    if context_dir is None or not any(_pin(context_dir, name) for name in ("extract", "judge", "synthesize")):
         return ""
     return (f" ({PIN_NOTE}; if your endpoint does not serve it, remove \"models\" from that "
             f"project.json to use your own)")

@@ -23,6 +23,7 @@ from app.control import (
     COMMAND_COACH_OFF,
     COMMAND_COACH_ON,
     COMMAND_COACH_UNMUTE,
+    COMMAND_SURVEY_ASKED,
     COMMAND_SURVEY_SKIP,
     COMMAND_SURVEY_UNSKIP,
 )
@@ -68,6 +69,7 @@ class OverlayController:
         # None: the defaults, remembered for this run only.
         self._coach_memory = coach_memory if coach_memory is not None else _DefaultCoachMemory()
         self._kind: "Optional[str]" = None
+        self._remember_reports = True
         self._list_projects = list_projects
         self._start_session = start_session
         self._clock = clock
@@ -82,6 +84,9 @@ class OverlayController:
         # The close the tray's Quit will run if the operator confirms.
         self._confirm_close: "Optional[Callable[[], None]]" = None
         self._closed = False
+        # The question the last `asked ›` named: a refusal report does not
+        # name it, and its note is about that question only.
+        self._last_marked_id: "Optional[str]" = None
         self.state = OverlayState()
 
     # --- window callbacks -------------------------------------------------
@@ -99,7 +104,11 @@ class OverlayController:
         self._window.set_projects(projects)
         self._render(self.state.picking())
 
-    def on_project_chosen(self, project: str, *, loopback_only: bool = False) -> None:
+    def on_project_chosen(self, project: str, *, loopback_only: bool = False, record_only: bool = False) -> None:
+        """`record_only` (2026-11-30, issue #28): the picker's "record only" --
+        this recording starts with the coach OFF from its first second,
+        whatever the coach was last left as. A choice for THIS call: it does
+        not change the remembered start mode (see `_remember_reports`)."""
         # The picker reports a cancel as an empty choice, so both paths land
         # here and there is exactly one place that leaves the picker.
         if not project:
@@ -116,7 +125,7 @@ class OverlayController:
         general = project_meta.is_unfiled(project)
         coached = True
         kind = KIND_UNFILED if general else KIND_PROJECT
-        coach_start = self._coach_memory.start_mode(kind)
+        coach_start = COACH_MODE_OFF if record_only else self._coach_memory.start_mode(kind)
         try:
             # `loopback_only` is threaded to BOTH the child and the state for
             # the same reason `coached` is: two independent derivations of one
@@ -132,6 +141,10 @@ class OverlayController:
             return
         self._started_at = self._clock()
         self._kind = kind
+        # A record-only start is not "how the operator left the coach": the
+        # interview's report of it is not remembered, until the operator moves
+        # the coach themselves during this call.
+        self._remember_reports = not record_only
         self._render(
             self.state.recording(
                 project, coached=coached, loopback_only=loopback_only,
@@ -176,6 +189,7 @@ class OverlayController:
         interview's `[coach-state]` report, like the microphone."""
         if not self._controls_live() or mode == self.state.coach_mode:
             return
+        self._remember_reports = True
         if mode == COACH_MODE_OFF:
             line = COMMAND_COACH_OFF
         elif mode == COACH_MODE_MUTED:
@@ -208,6 +222,19 @@ class OverlayController:
             return
         self._send(f"{COMMAND_SURVEY_UNSKIP} {question_id}")
         self._render(self.state.undo_used())
+
+    def on_mark_asked(self) -> None:
+        """`asked ›`, coach off (and after it, until the question on screen
+        moves on): marks the question ON SCREEN asked, by its id. No
+        optimistic change: the interview re-broadcasts the survey from what it
+        recorded, and the panel moves on from that; a refusal comes back as a
+        report, and only that shows a note."""
+        question_id = self.state.next_question_id
+        if not self._controls_live() or not self.state.can_mark_asked or question_id is None:
+            return
+        # What a refusal report will be about (the report does not name it).
+        self._last_marked_id = question_id
+        self._send(f"{COMMAND_SURVEY_ASKED} {question_id}")
 
     def on_stop_pressed(self) -> None:
         """Renders `stopping` BEFORE asking the session to stop.
@@ -336,9 +363,22 @@ class OverlayController:
             self._apply(event)
 
         if self.state.phase == STATE_RECORDING and self._started_at is not None:
-            elapsed = int(self._clock() - self._started_at)
+            now_s = self._clock() - self._started_at
+            elapsed = int(now_s)
             if elapsed != self.state.elapsed_s:
                 self.state = self.state.ticked(elapsed)
+                drained = True
+            # A refused `asked ›`'s note goes after its time, on this poll's
+            # clock: no thread and no timer of its own.
+            expired = self.state.asked_note_expired(now_s)
+            if expired is not self.state:
+                self.state = expired
+                drained = True
+            # The device follower's switch notice fades the same way, and its
+            # "say something" prompt appears on this clock.
+            device_expired = self.state.device_notice_expired(now_s)
+            if device_expired is not self.state:
+                self.state = device_expired
                 drained = True
 
         if drained:
@@ -359,13 +399,27 @@ class OverlayController:
             # the panel reading "MIC ON" over a closed microphone.
             self.state = self.state.with_microphone(bool(event.payload["enabled"]))
             return
+        if event.kind == "device" and event.payload is not None:
+            self.state = self.state.with_device_report(event.payload, self._recording_s())
+            return
         if event.kind == "coach" and event.payload is not None:
             # AUTHORITATIVE, like the microphone report above. And remembered:
             # the next recording of this kind starts the way this one was LEFT
             # (what the interview reached, never what was clicked).
             mode = str(event.payload["mode"])
-            self.state = self.state.with_coach_mode(mode)
-            if self._kind is not None:
+            # The hand-mark window too (app/coach/hand_mark.py); a report
+            # without it (an older test fake) leaves the overlay's own guess.
+            hand_mark = event.payload.get("hand_mark")
+            self.state = self.state.with_coach_mode(
+                mode, hand_mark=None if hand_mark is None else bool(hand_mark)
+            )
+            # A refused `asked ›` (2026-11-30): the report says why, and the
+            # note is shown from now, for `ASKED_NOTE_VISIBLE_S`.
+            refused = event.payload.get("refused")
+            if refused is not None:
+                self.state = self.state.with_asked_note(
+                    str(refused), now_s=self._recording_s(), question_id=self._last_marked_id)
+            if self._kind is not None and self._remember_reports:
                 try:
                     self._coach_memory.remember(self._kind, mode)
                 except Exception as exc:  # noqa: BLE001 -- a convenience must never stop the overlay
@@ -387,6 +441,12 @@ class OverlayController:
             self._session = None
             self._confirm_close = None  # any question about quitting is moot now
             self.state = OverlayState(error=event.message)
+
+    def _recording_s(self) -> float:
+        """Seconds since the recording started, on the controller's clock."""
+        if self._started_at is None:
+            return 0.0
+        return self._clock() - self._started_at
 
     def _render(self, state: OverlayState) -> None:
         self.state = state

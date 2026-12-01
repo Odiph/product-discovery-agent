@@ -108,7 +108,7 @@ def _show(target: Path, open_hub: "Callable[[str], int]", *, open_: bool) -> int
     missed_cli.print_report(cached.report, indent="  ", details=False)
     if open_:
         return open_hub(DEMO_PROJECT)
-    port = config_mod.load_config().author_port
+    port = config_mod.load_config().hub_port
     # The venv's python, never a bare `python` (2026-11-28): a system
     # interpreter has none of this project's packages.
     print(f"See it in the hub: .venv\\Scripts\\python -m app hub --project {DEMO_PROJECT} "

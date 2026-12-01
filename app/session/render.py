@@ -54,7 +54,10 @@ from app.coach.mode_events import (
     EVENT_COACH_UNMUTED,
     EVENT_SUGGESTION_MUTED,
 )
+from app.coach.coverage import is_asked_by_hand
 from app.coach.skips import EVENT_COVERAGE_SKIPPED, EVENT_COVERAGE_UNSKIPPED, skipped_question_ids
+from app.device_words import DEVICE_UNAVAILABLE_TEXT, DEVICE_WARNING_RESET_TEXT, failed_why_words, why_words
+from app.session import evidence as evidence_mod
 from app.session import evidence_view
 from app.session.bleed import detect_bleed
 from app.session.reader import SessionReadResult, read_session
@@ -169,9 +172,25 @@ def _render_latency_section(result: SessionReadResult) -> list[str]:
     correction = correct_interviewer_latencies(result.records)
     if correction.applied:
         latencies[INTERVIEWER] = list(correction.corrected)
+        # A stretch that began with the capture stopping on its own is not a
+        # release by the operator: counted apart, so the report never says they
+        # released the microphone more often than they did. A session with no
+        # such stretch reads exactly as before.
+        stopped = correction.capture_stopped_windows
+        if stopped:
+            opening = (
+                f"The microphone was off {correction.windows} time(s) for "
+                f"{correction.total_off_s:.0f}s in total: released by you "
+                f"{correction.windows - stopped} time(s), and {stopped} time(s) because "
+                f"its capture stopped."
+            )
+        else:
+            opening = (
+                f"The microphone was released {correction.windows} time(s) for "
+                f"{correction.total_off_s:.0f}s in total."
+            )
         lines.append(
-            f"The microphone was released {correction.windows} time(s) for "
-            f"{correction.total_off_s:.0f}s in total. Interviewer figures below are "
+            f"{opening} Interviewer figures below are "
             f"CORRECTED for that: the audio clock stops while the device is off, so "
             f"the stored `latency_s` (and `session.json`'s summary) are inflated by it."
         )
@@ -259,6 +278,30 @@ def _load_hypothesis_lookup(context_dir: "Optional[Path]") -> "tuple[dict[str, A
     return {hypothesis.id: hypothesis for hypothesis in hypotheses}, None
 
 
+def _unconfirmed_banner(session_dir: Path, metadata: "dict[str, Any]") -> "list[str]":
+    """ABOVE the transcript, like the bleed warning: every role below is a
+    guess until the operator confirms it."""
+    if evidence_mod.unconfirmed_transcript_filename_for(metadata) is None:
+        return []
+    summary = metadata.get("evidence_summary")
+    voiceprint_off = isinstance(summary, dict) and summary.get("voiceprint") is False
+    no_check = (
+        " The voiceprint check was off for this recording, so these are the raw engine labels "
+        "with nothing cross-checking them."
+    ) if voiceprint_off else ""
+    return [
+        "**Speakers not yet confirmed.** Who said what below is the file pass's guess "
+        "(the first voice heard is taken as the interviewer, unless you said otherwise), with "
+        "any corrections you recorded applied, and it can be wrong for whole stretches. Nothing "
+        "here is evidence yet: `extract` waits for the confirmation. Check it with "
+        f"`python -m app confirm-speakers {session_dir.name}` (it shows a line from each side for "
+        "every 3 minutes), correct a stretch with `--swap-range mm:ss-mm:ss` or a turn with "
+        "`--set-turn`, and confirm with `--confirm` (or `--swap`): this document is re-rendered "
+        f"each time the speakers change.{no_check}",
+        "",
+    ]
+
+
 def render_session(session_dir: Path, *, context_dir: "Optional[Path]") -> str:
     """Builds the full rendered document as text. Never writes anything --
     see `write_rendered_transcript` for the file-writing entry point used by
@@ -271,12 +314,15 @@ def render_session(session_dir: Path, *, context_dir: "Optional[Path]") -> str:
     not possible; every render still produces the whole document either
     way."""
     # A confirmed in-person session renders its confirmed turns (facts cite them).
+    # An imported recording not confirmed yet renders its file-pass turns,
+    # under the banner below: the operator reads them to decide what to confirm.
     live = read_session(session_dir)
-    result = evidence_view.view_from(session_dir, live)
+    result = evidence_view.view_from(session_dir, live, include_unconfirmed=True)
     fact_lookup, fact_note = _load_fact_lookup(context_dir)
     hypothesis_lookup, hypothesis_note = _load_hypothesis_lookup(context_dir)
 
     lines: list[str] = [f"# Transcript -- {session_dir.name}", ""]
+    lines.extend(_unconfirmed_banner(session_dir, live.metadata))
 
     if not result.closed:
         lines.append(
@@ -364,6 +410,10 @@ def _format_coverage_event_line(
     if record["event"] == EVENT_COVERAGE_ASKED:
         question_id = detail.get("question_id")
         question_text = survey_text_by_id.get(question_id, "<unknown survey item>")
+        if is_asked_by_hand(record):
+            # Marked by the operator, coach off or just back on (2026-11-30):
+            # nothing was matched, so there is no segment to quote.
+            return f"> [{elapsed}] coverage: marked asked by you {question_id!r} ({question_text!r})"
         matched_seq = detail.get("matched_seq")
         matched_text = segment_text_by_seq.get(matched_seq, "<segment not found>")
         return (
@@ -385,9 +435,82 @@ _CAPTURE_HEALTH_WORDS = {
 }
 
 
+_DEVICE_ONSET_WORDS = {
+    "stalled": "{device} stopped sending sound",
+    "no-signal": "no signal from {device}",
+    "muted": "{device} is muted in Windows",
+    "dead": "{device} stopped recording",
+    "quiet": "{device} is very quiet",
+    "narrowband": "headset call mode (lower quality)",
+}
+_DEVICE_CLEAR_WORDS = {
+    "stalled": "sound back",
+    "no-signal": "signal back",
+    "muted": "no longer muted",
+    "dead": "recording again",
+    "quiet": "no longer very quiet",
+    "narrowband": "back to normal quality",
+}
+_DEVICE_EVENTS = (
+    "device-switched", "device-switch-failed", "device-warning", "device-warning-cleared",
+    "device-watch-unavailable", "device-clash-kept", "keepalive-move-failed",
+)
+
+
+def _gap_words(gap_ms: Any) -> str:
+    """A reload leaves a gap in the recording; say about how long."""
+    if not isinstance(gap_ms, (int, float)) or gap_ms <= 0:
+        return ""
+    seconds = round(gap_ms / 1000)
+    if gap_ms < 500:
+        return " -- a gap of under a second"
+    if seconds <= 1:
+        return " -- a gap of about a second"
+    return f" -- a gap of about {seconds} seconds"
+
+
+def _format_device_event_line(record: "dict[str, Any]", *, elapsed: str) -> "Optional[str]":
+    """The device follower's events in plain words (2026-11-30). The overlay's
+    own "why" texts are reused, so the two never drift apart."""
+    event = record.get("event")
+    if event not in _DEVICE_EVENTS:
+        return None
+    detail = record.get("detail") or {}
+    side = detail.get("side") or ""
+    device = detail.get("device") or detail.get("new_device") or "no device"
+    head = f"> [{elapsed}]"
+    if event == "device-switched":
+        reason = detail.get("cause") if detail.get("reason") == "reload" and detail.get("cause") else detail.get("reason")
+        why = why_words(reason, detail.get("clash_with"))
+        note = f" ({why})" if why else ""
+        return f"{head} {side} switched to {detail.get('new_device') or device}{note}{_gap_words(detail.get('gap_ms'))}"
+    if event == "device-switch-failed":
+        why = failed_why_words(detail.get("reason"))
+        return f"{head} {side} side: couldn't switch to {device} ({why})"
+    if event == "device-warning":
+        template = _DEVICE_ONSET_WORDS.get(str(detail.get("status")))
+        if template is None:
+            return None
+        return f"{head} {side} side: {template.format(device=device)}"
+    if event == "device-warning-cleared":
+        if detail.get("reason") == "reopened":
+            return f"{head} {side} side: {DEVICE_WARNING_RESET_TEXT.format(device=device)}"
+        words = _DEVICE_CLEAR_WORDS.get(str(detail.get("status")), "back to normal")
+        return f"{head} {side} side: {words}"
+    if event == "device-clash-kept":
+        why = why_words("clash-kept", detail.get("clash_with"))
+        return f"{head} {side} stayed on {device} ({why})"
+    if event == "device-watch-unavailable":
+        return f"{head} {DEVICE_UNAVAILABLE_TEXT[0].lower()}{DEVICE_UNAVAILABLE_TEXT[1:]}"
+    return f"{head} {side} side: the keep-alive sound could not follow to {device}"
+
+
 def _format_operator_event_line(record: "dict[str, Any]", *, elapsed: str) -> "Optional[str]":
     """The operator's own live actions (2026-11-25), in plain words. `None` for
     any other event, which keeps its generic line."""
+    device_line = _format_device_event_line(record, elapsed=elapsed)
+    if device_line is not None:
+        return device_line
     event = record.get("event")
     detail = record.get("detail") or {}
     # `at_start` (2026-11-28): the mode the recording began in, from the
@@ -639,7 +762,12 @@ def _render_coaching_summary_section(result: SessionReadResult) -> "list[str]":
                 dropped_by_rule[field] += 1
 
     events = result.records_of_kind("event")
-    asked_count = sum(1 for r in events if r.get("event") == EVENT_COVERAGE_ASKED)
+    # Distinct questions, not events: a question marked asked by hand while the
+    # coach was off and heard again once it was back on is one question.
+    asked_count = len({
+        (r.get("detail") or {}).get("question_id") for r in events if r.get("event") == EVENT_COVERAGE_ASKED
+    })
+    by_hand_count = len({(r.get("detail") or {}).get("question_id") for r in events if is_asked_by_hand(r)})
     considered_count = sum(1 for r in events if r.get("event") == EVENT_COVERAGE_CONSIDERED)
 
     lines.append(f"- Cycles completed: {len(cycle_trigger_seqs)}")
@@ -662,11 +790,15 @@ def _render_coaching_summary_section(result: SessionReadResult) -> "list[str]":
         )
     lines.append(f"- Candidates dropped: {len(dropped) - withheld} ({dropped_breakdown})")
     lines.append(f"- Coverage: {asked_count} asked, {considered_count} considered with no match")
+    if by_hand_count:
+        # Off, or just back on before the question on screen moved on
+        # (`app/coach/hand_mark.py`, 2026-11-30).
+        lines.append(f"  ({by_hand_count} of them marked asked by you, with the coach off or just back on)")
     if result.metadata.get("coach_was_off"):
         # The script tracker pauses with the coach (2026-11-28): this count is
-        # a floor, not the whole call.
-        lines.append("  (questions you asked were not tracked while the coach was off; "
-                     "`coverage` can read them from the transcript)")
+        # a floor, not the whole call. Hand marks are known; the rest is not.
+        lines.append("  (questions you asked were not tracked while the coach was off, unless you "
+                     "marked them asked; `coverage` can read the rest from the transcript)")
     # The operator's live controls (2026-11-25). Printed only when used, so a
     # session without them renders exactly as before.
     if withheld:

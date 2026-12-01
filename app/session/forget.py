@@ -138,7 +138,9 @@ def _matches(row: Any, session_id: str) -> bool:
 def _count_facts(context_dir: Path, session_id: str) -> int:
     if not (context_dir / coach_corpus.FACTS_FILENAME).is_file():
         return 0
-    facts = coach_corpus.load_facts(context_dir, sessions_root=None)
+    # Hidden facts too (an undone confirmation): they are still on disk, and
+    # forgetting the interview must remove them.
+    facts = coach_corpus.load_facts(context_dir, sessions_root=None, include_hidden=True)
     return sum(1 for fact in facts if fact.session_id == session_id)
 
 

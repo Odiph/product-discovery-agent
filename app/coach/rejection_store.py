@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from app.coach.extract import Rejection
+from app.session import fact_visibility
 
 REJECTIONS_FILENAME = "rejections.json"
 
@@ -116,14 +117,19 @@ def replace_session_rejections(
     return path
 
 
-def load_rejections(context_dir: "Path | str") -> "tuple[dict[str, Any], ...]":
+def load_rejections(context_dir: "Path | str", *, include_hidden: bool = False) -> "tuple[dict[str, Any], ...]":
     """Every recorded rejection, newest run's rows last. Read-only, tolerant
     (same reasoning as `_load_existing_or_empty`), and returned as plain
     dicts rather than `Rejection`s: rows written by an older version of this
     file may carry fields this one does not know about, and a reader asking
     "what did we throw away and why" should see them rather than have them
-    dropped on the way through a stricter type."""
-    return tuple(_load_existing_or_empty(context_dir))
+    dropped on the way through a stricter type.
+
+    The rows of a session whose facts are hidden (`app/session/fact_visibility.py`)
+    are left out, as `corpus.load_facts` leaves out its facts; `include_hidden`
+    is for `extract --all`'s "already extracted" check."""
+    rows = tuple(_load_existing_or_empty(context_dir))
+    return rows if include_hidden else fact_visibility.visible_rows(context_dir, rows)
 
 
 def count_by_reason(context_dir: "Path | str") -> "dict[str, int]":

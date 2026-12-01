@@ -13,10 +13,14 @@ from __future__ import annotations
 import tkinter as tk
 from typing import Any, Callable, Optional, Sequence
 
+from app.device_words import DEVICE_WRAP_PX
 from app.overlay.model import (
     COACH_GENERAL_OFF_HINT,
     COACH_GENERAL_TAG,
     HINT_VISIBLE_MS,
+    MARK_ASKED_TEXT,
+    RECORD_ONLY_HINT_TEXT,
+    RECORD_ONLY_TEXT,
     MIC_OFF_HINT,
     MIC_ON_HINT,
     QUIT_CONFIRM_NO,
@@ -104,6 +108,7 @@ class OverlayWindow:
         on_coach_hide: "Callable[[], None]" = lambda: None,
         on_skip: "Callable[[], None]" = lambda: None,
         on_undo_skip: "Callable[[], None]" = lambda: None,
+        on_mark_asked: "Callable[[], None]" = lambda: None,
         on_quit: "Callable[[], None]",
         on_hide: "Optional[Callable[[], None]]" = None,
         on_quit_confirmed: "Callable[[], None]" = lambda: None,
@@ -124,6 +129,7 @@ class OverlayWindow:
         self._on_coach_hide = on_coach_hide
         self._on_skip = on_skip
         self._on_undo_skip = on_undo_skip
+        self._on_mark_asked = on_mark_asked
         self._on_quit = on_quit
 
         self.root = root if root is not None else tk.Tk()
@@ -459,12 +465,25 @@ class OverlayWindow:
                 font=self._f(FONT_LABEL), fg=FG_DIM, wraplength=self._px(RECORDING_WIDTH),
             ).pack(fill="x", padx=PAD, pady=(0, PAD))
         for path in self._projects:
+            # Each row: the name starts it the usual way; "record only" at the
+            # right starts it with the coach off (2026-11-30, issue #28). A
+            # second click target on the row, not a toggle to remember.
+            row = tk.Frame(self._body, bg=BG_PANEL)
+            row.pack(fill="x", padx=PAD, pady=1)
+            only = self._label(row, RECORD_ONLY_TEXT, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL, cursor="hand2")
+            only.pack(side="right", padx=8)
+            only.bind("<Button-1>", lambda _e, p=path: self._on_project_chosen(p, record_only=True))
             item = tk.Label(
-                self._body, text=path, font=self._f(FONT_BODY), fg=FG, bg=BG_PANEL,
+                row, text=path, font=self._f(FONT_BODY), fg=FG, bg=BG_PANEL,
                 anchor="w", padx=8, pady=5, cursor="hand2",
             )
-            item.pack(fill="x", padx=PAD, pady=1)
+            item.pack(side="left", fill="x", expand=True)
             item.bind("<Button-1>", lambda _e, p=path: self._on_project_chosen(p))
+        if self._projects:
+            self._label(
+                self._body, RECORD_ONLY_HINT_TEXT, font=self._f(FONT_LABEL), fg=FG_DIM,
+                wraplength=self._px(WRAP_PX),
+            ).pack(fill="x", padx=PAD, pady=(6, 0))
         cancel = tk.Label(self._body, text="cancel", font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG, cursor="hand2")
         cancel.pack(anchor="w", padx=PAD, pady=(6, PAD))
         cancel.bind("<Button-1>", lambda _e: self._on_quit_picking())
@@ -505,6 +524,25 @@ class OverlayWindow:
             row, MIC_ON_HINT if state.mic_on else MIC_OFF_HINT,
             font=self._f(FONT_LABEL), fg=FG_DIM,
         ).pack(fill="x", pady=(2, 0))
+        self._draw_device_lines(row, state)
+
+    def _draw_device_lines(self, row, state: OverlayState) -> None:
+        """The device follower's notice (2026-11-30): ALWAYS two label lines
+        tall, blank when there is nothing to say, so a notice appearing or
+        fading never moves what is below it. The model cuts and splits the
+        text (a lone side over both lines, two sides a line each); the wrap width is narrower than the panel's inside (a
+        wider one would widen the panel)."""
+        lines = state.device_lines
+        frame = tk.Frame(row, bg=BG)
+        frame.pack(fill="x", pady=(2, 0))
+        wrap = self._px(DEVICE_WRAP_PX)
+        for index in range(2):
+            text, warning = lines[index] if index < len(lines) else ("", False)
+            tk.Label(
+                frame, text=text, font=self._f(FONT_LABEL),
+                fg=ACCENT_HINT if warning else FG_DIM, bg=BG,
+                anchor="w", justify="left", wraplength=wrap,
+            ).pack(fill="x")
 
     def _link(self, parent, text: str, action: "Callable[[], None]", *, bg) -> Any:
         """A small text control: a plain click, no Ctrl guard, because every
@@ -518,6 +556,27 @@ class OverlayWindow:
 
         label.bind("<Button-1>", _clicked)
         return label
+
+    def _draw_asked_note(self, head, state: OverlayState) -> None:
+        """A refused `asked ›` says why, for a few seconds, in the place of
+        `asked ›` and the count (2026-11-30). Nothing the cursor could be on
+        may move: the window re-fits its width to the header, and `skip ›` and
+        `undo` sit at its right edge, so the note's slot is never NARROWER
+        than the `asked ›` and count it covers (an invisible copy of both
+        shares its grid cell). It is wider only when the note is, and then
+        only where the panel has room to spare (the smoke render, 2026-11-30)."""
+        slot = tk.Frame(head, bg=BG_PANEL)
+        slot.pack(side="right")
+        ghost = tk.Frame(slot, bg=BG_PANEL)
+        ghost.grid(row=0, column=0, sticky="e")
+        # The same widgets the header draws without a note, in the panel's own
+        # colour: they hold the width and show nothing.
+        self._label(ghost, MARK_ASKED_TEXT, font=self._f(FONT_LABEL), fg=BG_PANEL, bg=BG_PANEL).pack(
+            side="right", padx=(8, 0))
+        self._label(ghost, state.progress_line, font=self._f(FONT_LABEL), fg=BG_PANEL, bg=BG_PANEL).pack(
+            side="right")
+        self._label(slot, state.asked_note, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL).grid(
+            row=0, column=0, sticky="e")
 
     def _draw_coach_controls(self, parent, state: OverlayState, *, bg) -> None:
         """Right to left on the COACH header: what can be done FROM this mode."""
@@ -615,13 +674,28 @@ class OverlayWindow:
                     self._link(head, "undo", self._on_undo_skip, bg=BG_PANEL).pack(side="right", padx=(8, 0))
                 if state.can_skip:
                     self._link(head, "skip \u203a", self._on_skip, bg=BG_PANEL).pack(side="right", padx=(8, 0))
-                self._label(
-                    head, state.progress_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL
-                ).pack(side="right")
+                # Coach off, or just back on (2026-11-30): the operator marks it asked.
+                if state.asked_note is not None:
+                    self._draw_asked_note(head, state)
+                else:
+                    if state.can_mark_asked:
+                        self._link(head, MARK_ASKED_TEXT, self._on_mark_asked, bg=BG_PANEL).pack(
+                            side="right", padx=(8, 0))
+                    self._label(
+                        head, state.progress_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL
+                    ).pack(side="right")
                 self._label(
                     question, state.question_line, font=self._f(FONT_QUESTION), fg=FG, bg=BG_PANEL,
                     wraplength=self._px(WRAP_PX),
-                ).pack(fill="x", padx=8, pady=(2, 8))
+                ).pack(fill="x", padx=8, pady=(2, 0 if state.script_paused_line else 8))
+                # Coach off: the script no longer moves on by itself. Dim, and
+                # under the question rather than in place of it -- the question
+                # is what the interviewer reads from.
+                if state.script_paused_line:
+                    self._label(
+                        question, state.script_paused_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL,
+                        wraplength=self._px(WRAP_PX - 16),  # inside the panel's own 8px padding
+                    ).pack(fill="x", padx=8, pady=(2, 8))
 
             # The coach region only exists when the coach has said something.
             # An always-present empty box trains the eye to skip the place the

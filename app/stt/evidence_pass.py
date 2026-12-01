@@ -24,6 +24,7 @@ from typing import Callable, Optional
 
 from benchmark.engines.diarized import DiarizedSegmenter
 from app.session import evidence as ev
+from app.session import role_corrections as rc
 from app.stt.roles import SAMPLE_RATE, Embedder, RoleResolver
 
 # Turn cutting for the evidence transcript. The gap is the live default; the
@@ -119,9 +120,23 @@ def _check_eligible(meta: dict, room: Path) -> None:
     if "closed_at" not in meta:
         raise EvidencePassError("the session is still recording (or was never closed)")
     if meta.get(ev.EVIDENCE_KEY) == ev.EVIDENCE_CONFIRMED:
+        if room.is_file():
+            raise EvidencePassError(
+                "speakers are already confirmed (the audio was kept): run `confirm-speakers <session> --undo` "
+                "first to change them"
+            )
         raise EvidencePassError("speakers are already confirmed and the room audio was deleted")
     if not room.is_file():
         raise EvidencePassError(f"no room audio ({ev.ROOM_AUDIO_FILENAME}) in this session")
+    if (room.parent / rc.CORRECTIONS_FILENAME).is_file():
+        # A new pass numbers its turns afresh and may name the voices the
+        # other way round, so corrections recorded on this one would land on
+        # the wrong turns. Checked before anything is uploaded.
+        raise EvidencePassError(
+            "role corrections are recorded for the current transcript and would not fit a new one: "
+            "list them with `confirm-speakers <session> --list-corrections`, then remove them with "
+            "`confirm-speakers <session> --clear-corrections` and run this again"
+        )
 
 
 def _read_pcm(room: Path) -> bytes:

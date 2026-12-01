@@ -63,10 +63,16 @@
 
   function staleWhy(data) {
     var sessions = data.new_sessions;
-    var text = sessions && sessions.length
-      ? "The tree was built before " + sessions.length + " newer interview" + (sessions.length === 1 ? "'s" : "s'")
-        + " claims. Ask your agent to rebuild it."
-      : "The claims, hypotheses or outcome changed since this tree was built. Ask your agent to rebuild it.";
+    var text;
+    if (sessions && sessions.length) {
+      text = "The tree doesn't include " + plural(sessions.length, "newer interview", "newer interviews")
+        + " (" + sessions.join(", ") + "). Ask your agent to rebuild it.";
+    } else if (data.made_by && data.synthesize_model && data.made_by !== data.synthesize_model) {
+      text = "The tree was made by " + data.made_by + "; the synthesize model is now " + data.synthesize_model
+        + ". Ask your agent to rebuild it.";
+    } else {
+      text = "The claims, hypotheses or outcome changed since this tree was built. Ask your agent to rebuild it.";
+    }
     var dropped = data.last_tree_dropped || 0;
     if (dropped > 0) {
       text += " " + dropped + (dropped === 1 ? " citation in it no longer matches a claim."

@@ -647,6 +647,13 @@
     return card;
   }
 
+  // How many of this interview's facts are hidden, and why. Counts and the
+  // server's reason only: no fact of a hidden session is ever sent.
+  function hiddenSentence(hidden) {
+    return hidden.facts + " fact" + (hidden.facts === 1 ? " from this interview is" : "s from this interview are") +
+      " hidden (" + hidden.why + "): its transcript is no longer the one they were extracted from.";
+  }
+
   // Above the standings on purpose. Every zero below is conditional on
   // extraction having run, and until that is stated the page's default
   // rendering is a confident false negative: "Nothing supports this yet"
@@ -672,6 +679,9 @@
       "no-hypotheses": "No hypotheses are authored for this project, so no fact can bear on " +
         "anything. The empty columns below say nothing about this interview.",
       "unreadable": "The fact corpus could not be read, so nothing below reflects this interview.",
+      // An undone or re-roled import: its facts exist and are hidden. Built
+      // from `extraction.hidden` below, so no fixed sentence here.
+      "facts-hidden": null,
       "extracted": null
     };
     // An UNKNOWN status must not render a blank banner. `said[status]` is
@@ -683,12 +693,24 @@
     if (headline === undefined) {
       headline = "The page does not recognise the extraction status '" +
         extraction.status + "'. Treat every count below as unexplained.";
+    } else if (headline === null && extraction.status === "facts-hidden") {
+      headline = extraction.hidden
+        ? hiddenSentence(extraction.hidden) + " Nothing below reflects them."
+        : "This interview's facts are hidden, and the page received no count or reason for it.";
     } else if (headline === null) {
       headline = extraction.facts_this_interview + " fact" +
         (extraction.facts_this_interview === 1 ? "" : "s") + " extracted from this interview" +
         ", " + extraction.facts_without_bearings + " bearing on no hypothesis.";
     }
     box.appendChild(el("div", "extraction-headline", headline));
+    if (extraction.hidden) {
+      if (extraction.status !== "facts-hidden") {
+        box.appendChild(el("div", "extraction-hidden", hiddenSentence(extraction.hidden)));
+      }
+      // The server's sentence, the one `standing` prints: the commands in it
+      // are its to word, never rebuilt here.
+      box.appendChild(el("div", "extraction-remedy", extraction.hidden.remedy));
+    }
 
     if (extraction.status === "not-extracted" ||
         extraction.status === "no-facts-from-this-interview") {
@@ -972,7 +994,7 @@
   // Deliberately no prose: every claim is drawn above with its own quote and
   // its citation, and a generated paragraph here would be a second account of
   // the same evidence that a reader could not check against anything.
-  function renderSummary(summary, session) {
+  function renderSummary(summary, session, hidden) {
     var host = document.getElementById("summary");
     if (!summary) {
       // The two situations that produce no summary are distinguishable from
@@ -984,8 +1006,9 @@
       return;
     }
     if (!summary.fact_count) {
-      host.appendChild(el("p", "note",
-        "No claims from this interview are in the corpus, so there is nothing to count."));
+      host.appendChild(el("p", "note", hidden
+        ? "This interview's claims are hidden (see above), so there is nothing to count."
+        : "No claims from this interview are in the corpus, so there is nothing to count."));
       return;
     }
 
@@ -1253,7 +1276,7 @@
 
   // --- what extraction refused ---------------------------------------------------------
 
-  function renderRejections(rejections) {
+  function renderRejections(rejections, hidden) {
     var host = document.getElementById("summary");
     host.appendChild(el("h3", "panel-heading", "What extraction refused"));
 
@@ -1313,6 +1336,10 @@
         + Object.keys(mine.reasons).map(function (reason) {
           return mine.reasons[reason] + " " + reason;
         }).join(", ") + "."));
+    } else if (hidden) {
+      // Not ambiguous: its rejections are hidden with its facts, by one rule.
+      host.appendChild(el("p", "note",
+        "This interview's rejections are hidden with its facts (see above)."));
     } else {
       // AMBIGUOUS, and said as such. An extraction that refused nothing writes
       // no row naming this session, and neither does an extraction that never
@@ -1403,14 +1430,15 @@
     // source rather than two that can disagree.
     renderProposals(data.standings, data.session_id);
 
-    renderSummary(data.summary, data.session_id);
+    var hidden = data.extraction ? data.extraction.hidden || null : null;
+    renderSummary(data.summary, data.session_id, hidden);
     // Called SEPARATELY rather than from inside `renderSummary`, which returns
     // early on an unreadable corpus and on an interview with no claims. Neither
     // of those has any bearing on whether the interviewer's own questions were
     // judged or on what extraction refused, and nesting them would let one
     // absent artifact silently delete two unrelated panels.
     renderQuestionCritique(data.question_critique, data.project, data.session_id);
-    renderRejections(data.rejections);
+    renderRejections(data.rejections, hidden);
 
     var transcript = document.getElementById("transcript");
     document.getElementById("no-transcript").hidden = data.transcript.length > 0;

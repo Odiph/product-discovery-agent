@@ -507,7 +507,11 @@ def survey_block(
     lines = ["Survey (the interviewer's own plan for this call, in order):"]
     for item in survey:
         info = asked.get(item.id)
-        if info is not None:
+        if info is not None and getattr(info, "seq", None) is None:
+            # Marked asked by hand, coach off or just back on (2026-11-30): asked,
+            # but no segment was matched, so there is no moment to point at.
+            lines.append(f"- id={item.id!r} {SURVEY_ASKED_BY_HAND_MARK}: {item.text}")
+        elif info is not None:
             lines.append(
                 f"- id={item.id!r} [ASKED -- interviewer segment seq={info.seq}, "
                 f"audio_end_s={info.audio_end_s:.2f}]: {item.text}"
@@ -530,6 +534,11 @@ NO_SURVEY_TEXT = (
 )
 
 SURVEY_SKIPPED_MARK = "[SKIPPED -- the interviewer marked it answered already; do not advance to it]"
+# Says only what holds for every hand mark: since 2026-11-30 (issue #28) one
+# may be made with the coach off OR just after it came back on
+# (`app/coach/hand_mark.py`), so the text no longer names the coach's mode.
+# Printed only for a call that holds a hand mark: never-off calls are unchanged.
+SURVEY_ASKED_BY_HAND_MARK = "[ASKED -- the interviewer marked it asked by hand; no segment to point at]"
 
 _TRANSCRIPT_HEADER = "Transcript so far (both speakers, in order):"
 
@@ -546,7 +555,22 @@ _TRANSCRIPT_HEADER = "Transcript so far (both speakers, in order):"
 TRANSCRIPT_CACHE_CHUNK = 25
 
 
+# Where the transcript skips a stretch the coach was OFF for (2026-11-30, issue
+# #28, re-audit I-1): those words were never sent, and the promise is that they
+# never are. Said in place of them, once per stretch, so the model reads a
+# break in the conversation as a break rather than as two adjacent turns, and
+# is told not to fill it in. Neutral on purpose: why the coach was off is the
+# interviewer's business. Never emitted in a call that was never off, whose
+# prompt stays byte-identical.
+TRANSCRIPT_GAP_NOTE = (
+    "[a stretch of this call is not shared with you: the interviewer had the coach off. "
+    "Do not guess what was said in it.]"
+)
+
+
 def _transcript_line(seg: "object") -> str:
+    if getattr(seg, "kind", None) == "gap":
+        return TRANSCRIPT_GAP_NOTE
     return f"[seq={seg.seq} speaker={seg.speaker} t={seg.audio_end_s:.2f}s] {seg.text}"
 
 

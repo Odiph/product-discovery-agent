@@ -51,6 +51,9 @@ class SupervisedCapture(Protocol):
     @property
     def queue(self): ...  # exposes `.maxsize`
 
+    @property
+    def is_suspended(self) -> bool: ...  # optional: a double without it is never suspended
+
     def reopen(self, new_device: DeviceInfo) -> None: ...
 
     def mark_dead(self) -> None: ...
@@ -78,7 +81,12 @@ class StreamSupervisor:
         store: SessionStore,
         device_resolver: Optional[Callable[[], DeviceInfo]] = None,
         config: Optional[SupervisorConfig] = None,
+        on_dead: Optional[Callable[[], None]] = None,
     ) -> None:
+        """`on_dead`, when given, is called ONCE when this stream is found
+        dead, from the supervisor's own thread, after the `dead` event is
+        written. The interviewer's uses it to report `[mic-state] off`, so the
+        overlay cannot keep reading MIC ON over a stream that has stopped."""
         self._speaker = speaker
         self._capture = capture
         self._store = store
@@ -90,6 +98,8 @@ class StreamSupervisor:
         self._last_dropped = 0
         self._last_device_check = 0.0
         self._last_failed_identity: Optional[str] = None
+        self._on_dead = on_dead
+        self._dead_reported = False
 
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -115,6 +125,18 @@ class StreamSupervisor:
         return self._lagging
 
     def start(self) -> None:
+        # A restarted supervisor watches a freshly started capture (the
+        # operator's "mic on"), so a death reported for the last one does not
+        # silence the report for this one.
+        self._dead_reported = False
+        # Nor does a device that failed to open for the LAST capture stay
+        # barred from this one. `_last_failed_identity` exists to stop a retry
+        # LOOP against a broken device inside one capture's life; kept across
+        # the operator's "mic on" it also stopped any retry for the rest of the
+        # call, so a headset that failed once mid-renegotiation and then
+        # settled was never followed again (audit finding I2 of 7b57712). A
+        # restart is the operator asking for a fresh attempt.
+        self._last_failed_identity = None
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._run, name=f"supervisor-{self._speaker}", daemon=True
@@ -137,11 +159,41 @@ class StreamSupervisor:
         (interval-gated) the device-change watch. Public so tests can drive
         it deterministically without depending on thread timing."""
         if self._capture.is_dead:
+            self._report_dead()
             return
         self._check_idle()
         self._check_lag()
         self._check_drops()
         self._check_device_change()
+
+    def _report_dead(self) -> None:
+        """A capture that is dead and was not killed by `_check_device_change`
+        -- its thread raised. Before 2026-11-30 this returned in silence: the
+        thread printed a traceback, and the transcript showed only an `idle`
+        side, which is what a silent speaker also looks like."""
+        if self._dead_reported:
+            return
+        self._dead_reported = True
+        failure = getattr(self._capture, "failure", None)
+        self._store.append_event(
+            event=EVENT_DEAD, speaker=self._speaker,
+            detail={
+                "device": self._capture.device.name,
+                "reason": f"capture thread stopped: {failure or 'unknown'}",
+            },
+        )
+        self._notify_dead()
+
+    def _notify_dead(self) -> None:
+        if self._on_dead is None:
+            return
+        try:
+            self._on_dead()
+        except Exception as exc:  # noqa: BLE001 -- the supervisor must outlive its listener
+            logger.error(
+                "dead-stream listener failed speaker=%s error_type=%s",
+                self._speaker, type(exc).__name__,
+            )
 
     def _check_idle(self) -> None:
         health = self._capture.health
@@ -185,6 +237,11 @@ class StreamSupervisor:
     def _check_device_change(self) -> None:
         if self._device_resolver is None or self._capture.is_dead:
             return
+        if getattr(self._capture, "is_suspended", False):
+            # Mid PortAudio reload: `reopen` refuses (it raises DeviceOpenError),
+            # and treating that refusal as a failed device change would mark a
+            # healthy side dead. The reload re-opens the side itself.
+            return
         now = time.monotonic()
         if now - self._last_device_check < self._config.device_poll_interval_s:
             return
@@ -214,6 +271,8 @@ class StreamSupervisor:
                 event=EVENT_DEAD, speaker=self._speaker,
                 detail={"device": new_device.name, "reason": str(exc)},
             )
+            self._dead_reported = True
+            self._notify_dead()
         else:
             self._last_failed_identity = None
             self._store.append_event(

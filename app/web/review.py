@@ -79,6 +79,7 @@ from app.coach.interview_summary import people_bounds
 from app.session.talk_share import talk_share
 from app.web.participant import register_participant_routes
 from app.web import review_coverage
+from app.web.review_hidden import hidden_here
 
 logger = logging.getLogger(__name__)
 
@@ -261,12 +262,17 @@ def standing_for(
 STATUS_EXTRACTED = "extracted"
 STATUS_NOT_EXTRACTED = "not-extracted"
 STATUS_NO_FACTS_FROM_THIS_INTERVIEW = "no-facts-from-this-interview"
+# This interview HAS facts and every one is hidden (`app/web/review_hidden.py`):
+# an undone or re-roled import. Not `no-facts-from-this-interview`, whose
+# sentence says nothing was extracted or found.
+STATUS_FACTS_HIDDEN = "facts-hidden"
 STATUS_NO_HYPOTHESES = "no-hypotheses"
 STATUS_UNREADABLE = "unreadable"
 ALL_EXTRACTION_STATUSES = (
     STATUS_EXTRACTED,
     STATUS_NOT_EXTRACTED,
     STATUS_NO_FACTS_FROM_THIS_INTERVIEW,
+    STATUS_FACTS_HIDDEN,
     STATUS_NO_HYPOTHESES,
     STATUS_UNREADABLE,
 )
@@ -279,6 +285,7 @@ def _extraction_status(
     session_id: "Optional[str]",
     unreadable: bool,
     corpus_exists: bool,
+    hidden: "Optional[dict[str, Any]]" = None,
 ) -> "dict[str, Any]":
     """Whether this page KNOWS anything about this interview yet.
 
@@ -316,6 +323,8 @@ def _extraction_status(
         status = STATUS_NO_HYPOTHESES
     elif not corpus_exists:
         status = STATUS_NOT_EXTRACTED
+    elif not mine and hidden is not None:
+        status = STATUS_FACTS_HIDDEN
     elif not mine:
         # SPLIT OUT from `not-extracted` after the 2026-08-12 audit, which
         # observed that one word was covering two situations and that the
@@ -343,6 +352,10 @@ def _extraction_status(
         "facts_this_interview": len(mine),
         "facts_without_bearings": without_bearings,
         "hypotheses_loaded": len(hypotheses),
+        # ALWAYS present: null, or this interview's hidden facts (how many,
+        # why, the commands that bring them back). Said under any status,
+        # `no-hypotheses` included, since its remedy is the operator's to run.
+        "hidden": hidden,
     }
 
 
@@ -649,6 +662,7 @@ def build_review(
         session_id=session_id,
         unreadable=review["facts_error"] is not None,
         corpus_exists=corpus_exists,
+        hidden=None if review["facts_error"] is not None else hidden_here(paths, session_id),
     )
     # ONE pass over the corpus for this answer, computed here and handed to
     # every reader below. `summarize_interview` looks at every fact on disk and

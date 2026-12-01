@@ -73,7 +73,7 @@ tool asks for or records consent on your behalf.
 |---|---|---|
 | Live audio of both sides | Soniox (speech-to-text) | Throughout every recorded call |
 | Transcript text, your brief, survey, hypotheses, your own rules (`process.md`) and prior claims | Anthropic, or the OpenAI-compatible endpoint you configure (`COACH_BASE_URL`) | Every coaching cycle during a call, and when you run `extract` or `critique-questions`. `missed --group model --yes` (and `themes --group model --yes`) sends the extracted claims once, never quotes; `missed --group model --yes` then sends, once, YOUR OWN turns (the question right before each recurring topic, and up to two of your questions before it) with the topic labels, and then, once more, your next turns after each time a recurring topic came up with the same labels; never the interviewee's words, so under `--group model` it is no longer claims only. `coverage --yes` sends your own turns of imported interviews and the survey, once |
-| Every extracted claim in the project (claim text, interview id, which hypotheses it bears on), your hypothesis statements with their kind and parent, your outcome, and the previous synthesized tree's node labels and structure; never a quote, never a transcript, never a falsifier or criterion | The same coach endpoint, to the judge model | Once, when you run `synthesize --yes`; again only after the claims, the hypotheses, the outcome, the model or the prompt change |
+| Every extracted claim in the project (claim text, interview id, which hypotheses it bears on), your hypothesis statements with their kind and parent, your outcome, and the previous synthesized tree's node labels and structure; never a quote, never a transcript, never a falsifier or criterion | The same coach endpoint, to the synthesize model (`SYNTHESIZE_MODEL`, default Claude Sonnet 5.5) | Once, when you run `synthesize --yes`; again only after the claims, the hypotheses, the outcome, the model or the prompt change |
 | What `prep` already shows you: each gap (the hypothesis, its kind, why it is a gap), the survey's questions, your brief items (from `brief.json` only, never the claims the coach's brief adds), the hypothesis statements, the mirror's habit labels and `missed`'s topic labels. Never anything an interviewee said | The same coach endpoint, on `JUDGE_MODEL` | When you run `prep --draft --yes`, once per change to any of them; never without `--yes` |
 | Code you added with `kb add`, and research you typed yourself with `kb add --type research` (never interviews, conversations, emails, or anything typed as research by guess) | The same coach endpoint | When you run `kb digest`, once per new or changed document. Its notes then ride in the coach's prompt every cycle |
 | A recording you import (`import <file>.wav --yes`) | Soniox: the whole file, uploaded for the same file pass `diarize-after` runs (their copy is deleted afterwards) | Once per imported recording, and again only if you re-run `diarize-after` on it. Never without `--yes` |
@@ -270,18 +270,70 @@ their ids): `extract` and `hub` read the file strictly and refuse it until you d
 
 ### Controls on the overlay during the call
 
-Every one of these is a plain click and can be undone. Each is written into the
+Every one of these is a plain click, and all but **asked ›** can be undone. Each is written into the
 transcript with its time, so nothing is lost after the call.
 
 | Control | Where | What it does | What the reports show afterwards |
 |---|---|---|---|
 | **skip ›** | next-question panel | Moves past the question on screen because the answer already came up. Each click skips one more. **undo** appears for 8 seconds after each skip | "Skipped by you", in its own column. Never counted as asked, and prep does not list it as "never reached". If you later ask it anyway, it counts once, as asked |
+| **asked ›** | next-question panel, **coach off**, and just after you turn it back on | Marks the question on screen asked, because you just asked it and the paused tracker cannot hear it. Moves to the next one at once. No undo. It stays after you turn the coach back on (or to muted), because your first turn after that is not shown to the tracker either: if that turn was the question on screen, click **asked ›**. It goes when the question on screen moves on: the tracker ticks a question (any question, not only the one on screen), or you skip or mark one. **undo** of a skip puts it back the way that skip found it: if the skip took **asked ›** away, undo brings it back (unless the tracker ticked a question, or you marked or skipped one, in between). Talking, an "mm-hm" or an echo of the other side does not close it. Turning the coach off and on again brings it back for the question on screen then. If a click is refused, a dim note takes its place for about three seconds: "already ticked" (the tracker or an earlier click already counted it: nothing to do) or "not recorded: use skip ›" (the question moved on just before your click reached the interview). It never appears in a call where the coach was never off | Counted as asked everywhere (hub, prep, the report), marked "marked asked by you" on the timeline. Not a skip: use **skip ›** when the answer came up without you asking |
 | **hide** | coach header | Clears the current card. The next suggestion shows as usual | "coach card hidden by you" on the timeline |
+| **MIC ON / MIC OFF** | recording panel | Releases your microphone (nothing of yours is recorded or transcribed), or opens it again. On a "system audio only" recording it opens the microphone for the first time, which records your side from then on. If the microphone stops on its own (or a switch to another microphone fails), the panel turns to **MIC OFF**: click to open it again, and that click looks the device up afresh: the one you pinned with `--interviewer-device` (or `APP_INTERVIEWER_DEVICE`) if you pinned one, otherwise the default microphone (with devices following: the microphone the follower would choose now), instead of simply re-opening the one that failed. With `APP_FOLLOW_DEVICES=0`, a microphone that was connected, or made the Windows default, after the recording started may not be found until the next recording; with devices following (the default) the click opens the follower's current target for the microphone instead (see "Devices during a recording"). A pinned microphone that is not there stays **MIC OFF** and the timeline says which name was not found; plug it in or switch it on and click again. A plain off and on with nothing failed opens the same microphone again with `APP_FOLLOW_DEVICES=0`; with devices following, it opens the microphone the follower would choose now, which is a different one if Windows or the call moved while it was off; the panel and the transcript then show that as a switch | "microphone" events on the timeline, so a silent stretch on your track reads as released, not as you saying nothing; each "on" names the microphone it opened (`reresolved` when it was looked up afresh after a failure), and one that failed names the microphone and why |
 | **mute / unmute** | coach header | No cards while muted. The coach keeps running and every suggestion is still written, marked not shown | "Withheld while the coach was muted or off", never counted as dropped by the critic, and outside the uptake number |
-| **off / turn on** | coach header | Nothing you or they say goes to the AI model until you turn it back on: no suggestions, and the script panel pauses (questions you ask meanwhile are not ticked off live). Transcription keeps running, and is still billed by the transcription service | "coach off by you" and "coach back on (N turns not coached)" on the timeline. The session counts as only partly tracked: prep and the hub never call a question "never asked" from it, and `coverage --yes` (a model call) reads what you asked from the transcript |
+| **off / turn on** | coach header | Nothing you or they say while it is off goes to the AI model for the rest of the call: once you turn it back on, the coach sees the call with each off stretch left out (it is told a stretch was not shared), and each speaker's first turn after you turn it on is left out too, because it may have begun while the coach was off; their first turn gets no suggestion, and your first question is not ticked off on the script, so **asked ›** stays on the panel until the question on screen moves on: click it if that first question was the one on screen. A turn that was still being transcribed when you clicked off is left out as well. The commands you run after the call (`extract`, `coverage --yes`) read the whole transcript, off stretches included. While off: no suggestions, and the script panel pauses (questions you ask meanwhile are not ticked off live). The next question stays on screen with "coach off: asked › when you ask it, skip › if answered anyway" under it: read from it and step through it by hand, microphone on or off. Transcription keeps running: the audio still goes to the transcription service (Soniox), and is billed | "coach off by you" and "coach back on (N turns not coached)" on the timeline. The session counts as only partly tracked: what it did record (questions heard while the coach was on, questions you marked **asked ›**, skips) is known and counted; the rest is "not found, check by hand", never "never asked", and `coverage --yes` (a model call) reads it from the transcript |
 
 The overlay shows the state the interview actually reached, not just the
 button you clicked.
+
+### Devices during a recording
+
+The recorder follows your devices on its own. You do not pick them: the
+**CALL** side (the other person's voice) records the output the call app plays
+through, or the Windows default output when no call app is playing. The **MIC**
+side records the microphone the call app has open, or the Windows
+communications default microphone. Change the Windows default, connect a
+headset, or move the call to another output, and after a second and a half the
+recording moves with it. A device plugged in after the recording started is
+found too (the recorder re-reads the device list for it, for up to ten
+seconds). A device you pinned with `--interviewer-device` or
+`--interviewee-device` (or the `APP_` settings) is never swapped for another: if
+it is missing, that side says so.
+
+The overlay shows a line per side, MIC and CALL. A switch shows for about ten
+seconds, then fades to the plain line:
+
+| You see | It means |
+|---|---|
+| `MIC -> Bose QC45 (Windows default changed)` | The microphone moved. The reason in brackets is one of: Windows default changed, the call moved here, the last one disconnected, it stopped sending sound (re-opened), new device, re-opened after it stopped. `CALL -> ...` is the same for the other side |
+| `... - listening...` then `... - hearing` | After a switch the recorder waits for real sound on the new device. "hearing" means it arrived. After about ten seconds of "listening..." the overlay says `MIC: say something to check <device>`; speak, and it should change to "hearing" |
+| `MIC: <device> stopped sending sound` (or `CALL:`) | The device is open but delivers nothing. The recorder re-opens it once by itself |
+| `MIC: no signal from <device>` or `CALL: no signal from <device>` | Frames arrive but are all silence: the wrong or a dead device. The line stays until real sound proves it is back |
+| `MIC: <device> is muted in Windows` (or `CALL:`) | Windows has the device muted. Unmute it in Windows sound settings |
+| `MIC: <device> stopped recording` (or `CALL:`) | The device vanished or its capture failed. Unless you pinned the device on the command line, the recorder tries once to re-open on the right device; for your microphone **MIC OFF** shows and a click re-opens it |
+| `MIC: couldn't switch to <device> (why)` (or `CALL:`) | The new device could not be used. Why is one of: not visible yet, two devices share that name, no suitable device, the device change got stuck, it would not open |
+| `MIC: headset call mode (lower quality)` | The headset is in Bluetooth hands-free mode (16 kHz mono). A dim note, not a fault |
+| `MIC: <device> is very quiet` | The microphone has been heard but only faintly. A dim note: move closer or raise its level |
+| `Device watching unavailable: devices will not follow Windows` | The recorder could not read Windows' audio state. The recording works on the devices it started with; check the devices before the next call |
+
+When both sides have something to say at once, each gets one shortened line;
+the transcript's timeline keeps the full wording and the device names involved.
+While you have the microphone off, its line stays empty: nothing follows or
+watches a microphone you released. A microphone that stopped on its own still
+says so (`MIC: <device> stopped recording`).
+
+**The Bluetooth headset exception.** A headset such as the Bose QC45 has two
+modes: stereo for listening, and hands-free (call mode) when its microphone is
+in use. Opening its microphone while recording its stereo output would drop the
+headset into call mode and cut the call's sound. So when the call plays on the
+headset, the recorder keeps your microphone on the other device (for example a
+webcam microphone) and the overlay says `MIC stays on <device> (<headset>'s own
+mic would cut its sound)`. To use the headset's own microphone anyway, pin it
+with `--interviewer-device` and accept the lower quality.
+
+**Turning it off.** Set `APP_FOLLOW_DEVICES=0` in `.env` (or the environment) to
+get the previous behaviour exactly: devices are chosen once at the start, with
+no following and no MIC/CALL notices. If a recording misbehaves in a way that
+looks like device switching, try this first.
 
 **Every recording has the switch, unfiled ones too.** An unfiled recording gets
 a **general** coach: interviewing advice with no brief, survey or past facts
@@ -293,13 +345,29 @@ for that kind: unfiled recordings start **off** until you first turn one on
 defaults. From a terminal, `start --general-coach` and
 `start --coach-start off|muted|on` do the same.
 
+**Recording a project with no AI model listening.** In the project list, click
+**record only** at the right of the project instead of its name. That recording
+starts with the coach off from its first second, so nothing said while it is off
+goes to the coach or to the script tracker, even after you turn the coach on (see the
+off row above). Turning the coach off after an ordinary start is not the same: what
+was said before you clicked off was sent while the coach was on. The
+recording is filed in the project as usual, so its brief, survey and hypotheses still
+apply to `extract`, `synthesize`, `prep` and the hub afterwards, and the script stays
+readable on the overlay (step it with **asked ›** and **skip ›**). **record only** is
+for this call: the next ordinary recording still starts the way you last left the
+coach. It is not fully offline: the audio still goes to the transcription service
+(Soniox), as in every recording, and `extract` and the other post-call commands send
+the transcript to the AI model when you run them. From a terminal,
+`start --coach-start off --project <path>` does the same; `start --no-coach
+--project <path>` also records a filed project with no coach, but loads no script at all.
+
 **Pre-flight rules — not fixable in code, read them every time:**
 
 - Fix your call output device (Zoom/Meet/Teams) *before* pressing start.
-  **Do not change it mid-call** — the loopback stream stays bound to whatever
-  was default when it opened; plugging in headphones mid-call is detected and
-  triggers one automatic re-open, but is still slower and riskier than not
-  changing it at all.
+  Changing it mid-call is now followed automatically (see "Devices during a
+  recording"), but a switch still costs a moment of audio and is riskier than
+  not changing anything. With `APP_FOLLOW_DEVICES=0` the old rule applies: the
+  loopback stream stays bound to whatever was default when it opened.
 - Disable sleep / set the power plan to "never sleep" for the call's duration.
 - Loopback captures **everything the machine plays**, not just the call app —
   close other audio sources (music, notifications) before starting.
@@ -398,6 +466,29 @@ changing it re-judges once and never reuses the old answer.
 
 ```
 JUDGE_MODEL=anthropic/claude-sonnet-5.5
+```
+
+**`SYNTHESIZE_MODEL`** picks the model for `synthesize`, the one call per
+project that builds the opportunity solution tree. Unset, it is
+`claude-sonnet-5-5`: a weaker model produced structure the checks had to drop
+on the first real project, and one call per project makes the difference in
+cost small. `synthesize --model <id>` overrides it for one run; `tree`,
+`standing` and the hub keep expecting the configured model and call that tree
+out of date, so keep a choice with the variable or a project pin. A project's
+`project.json` can pin it as `"models": {"synthesize": "<id>"}`; a project
+that pins `judge` or `extract` but not `synthesize` uses that pin, and any pin
+beats the variable, so on a pinned project only a `"synthesize"` pin keeps
+another model. `JUDGE_MODEL` and `EXTRACT_MODEL` no longer choose it (they
+did before this variable existed), so a tree built with them reads as out of
+date once, naming both models, until you rebuild it. With
+`COACH_BASE_URL` pointing at another provider and no `SYNTHESIZE_MODEL`, it
+follows `JUDGE_MODEL` (then `EXTRACT_MODEL`, then `COACH_MODEL`), so that
+provider is never sent an Anthropic id. Changing the model makes the cached
+tree out of date: `synthesize` says which model made it and which one it would
+use now before you pay again.
+
+```
+SYNTHESIZE_MODEL=claude-sonnet-5-5
 ```
 
 Worth setting, because the extraction model is measurably the weak link: it
@@ -534,10 +625,18 @@ your own browser. Here the consequence of getting that wrong is worse than the
 authoring hole those guards were added for: a cross-origin POST would choose
 which customer's knowledge grounds your next interview.
 
-One limitation, stated rather than discovered: `DEFAULT_APP_PORT` (8765) and
-`DEFAULT_AUTHOR_PORT` (8766) are fixed and never auto-chosen, so two projects
-cannot run at once. That is acceptable given the one-PyAudio-instance rule,
-which already forbids two concurrent interviews on one machine.
+Each local page has its own fixed port, never auto-chosen, so the URL each
+command prints is always the one listening: the live view 8765 (`APP_PORT`),
+the hub 8766 (`APP_HUB_PORT`), the authoring page 8767 (`APP_AUTHOR_PORT`) and
+the console 8768 (`APP_CONSOLE_PORT`). So the hub and the authoring page can be
+open at the same time, for example the survey in one and last week's interview
+in the other. Before 2026-11-30 all three shared 8766; if you set
+`APP_AUTHOR_PORT` to move the hub, set `APP_HUB_PORT` instead. A `.env` that
+still says `APP_AUTHOR_PORT=8766` now puts the authoring page on the hub's port,
+so the two clash again: delete that line, or set it to 8767. One limitation,
+stated rather than discovered: two projects cannot run the same page at once.
+That is acceptable given the one-PyAudio-instance rule, which already forbids
+two concurrent interviews on one machine.
 
 ### Keeping test sessions apart
 
@@ -635,8 +734,12 @@ confirmed with `git check-ignore`, never by reading `.gitignore`) containing:
   (see below). Already covered by the existing `*.wav` ignore rule.
 - Imported recordings only: `room.wav`, the session's copy of the imported
   audio, kept **without** any flag so `diarize-after` can re-pass it, and
-  deleted by `confirm-speakers --confirm`. Until then it is a full recording
-  of a real person. Also `evidence.jsonl`, the slower evidence pass's turns.
+  deleted by `confirm-speakers --confirm` (not with `--keep-audio`: then it
+  stays until a later `--confirm` without that flag). Until then it is a full
+  recording of a real person. Also `evidence.jsonl`, the slower evidence
+  pass's turns, and `role_corrections.json` once you record a correction to
+  who said what (see below). It is kept after confirming, as the record of what
+  you changed.
 
 ## Reading the transcript after the call
 
@@ -750,6 +853,11 @@ an estimated input-token count and calls nothing; with `--yes` it runs them
 one at a time, keeps going past a failure, and prints a per-interview summary.
 `--force` extracts the already-extracted ones too.
 
+After a successful `extract` (one session, or `--all` once at the end) the
+last line is the next step, `Next: python -m app synthesize --project acme`,
+with what that call would cost in tokens; nothing is called. When the tree
+already covers the claims it points to `tree` instead.
+
 ### Importing past interviews
 
 ```
@@ -773,8 +881,8 @@ uploaded to Soniox for the file pass `diarize-after` runs (paid, needs
 `SONIOX_API_KEY`; their copy is deleted afterwards), and you then say who is
 who with `confirm-speakers`, which deletes the session's copy. `--me` is not
 used: a recording names nobody, so the first voice is taken as the
-interviewer until you confirm, or `--swap`. `extract` refuses the session
-until then. Without `--yes` it shows the file, its length and size and where
+interviewer until you confirm. To change that, use `--swap`, or the
+corrections below. `extract` refuses the session until then. Without `--yes` it shows the file, its length and size and where
 it would be uploaded, and writes and sends nothing. Your own file is never
 touched. A file that cannot be decoded is refused before anything is
 uploaded, with the ffmpeg command that converts it; a file with a few
@@ -782,19 +890,146 @@ undecodable stretches is imported with a warning saying how much was skipped.
 A file over 300 minutes is refused too. If the file pass fails, the session
 and its audio stay: retry with `diarize-after <session>`, or `forget` it.
 
+**The voiceprint model is required.** The file pass's own speaker labels can
+flip for whole stretches of a real recording (code-switched speech makes it
+worse), and the voiceprint is what checks every turn of at least a second
+against both voices. So `import` of a recording and `diarize-after` refuse to
+run while the model is missing: nothing is written and nothing is uploaded,
+and the error says to run `fetch-voiceprint-model` once. The dry run (without
+`--yes`) says so too. To go ahead without the check anyway, pass
+`--no-voiceprint`; the roles are then the raw engine labels, so read the
+`confirm-speakers` preview with care.
+
 The after-import steps, when the file pass needs re-running or the speakers
 still need confirming:
 
 ```
 python -m app fetch-voiceprint-model      # once per machine: the speaker-embedding model (about 25 MB, SHA-256 verified)
-python -m app diarize-after <session>      # uploads room.wav to Soniox (paid), voiceprint cross-check
+python -m app diarize-after <session>      # uploads room.wav to Soniox (paid), voiceprint cross-check; refuses without the model unless --no-voiceprint
 python -m app confirm-speakers <session>   # shows who said what; add --confirm (or --swap) to record it
+python -m app confirm-speakers <session> --swap-range 00:00-11:05   # records a correction; confirms nothing
+python -m app confirm-speakers <session> --confirm --keep-audio      # confirms, keeps room.wav so --undo still works
+python -m app confirm-speakers <session> --delete-audio            # deletes the kept room.wav, keeps the confirmed roles
 python -m app extract <session>            # refuses until the speakers are confirmed
 ```
 
 `room.wav` is the session's kept copy of the imported audio.
 `confirm-speakers --confirm` deletes it. `--disputed label|voiceprint`
 settles turns the voiceprint disagreed with.
+
+**Correcting who said what.** When the roles are wrong for only part of the
+recording, one `--swap` cannot fix them. Record corrections instead. Each run
+that records one confirms nothing: it prints what is on file and the preview
+with the corrected roles, so you can check before you confirm.
+
+| Flag | What it records |
+|---|---|
+| `--swap-range mm:ss-mm:ss` | swap the roles of every turn that **ends** in this stretch. Repeatable. |
+| `--set-turn <seq>=interviewer` (or `=interviewee`) | one turn's role, whatever else says. Repeatable. |
+| `--interviewer-label <label>` | which of the file pass's own speaker labels (`1`, `2`, ...) is you. Replaces "the first voice heard". Every other label is the interviewee. |
+| `--list-corrections` | shows what is recorded. |
+| `--clear-corrections` | forgets all of it. Given with new corrections, they replace the old ones in one step; if a new one is refused, the old ones stay. |
+| `--turns [mm:ss-mm:ss]` | lists every turn (or those ending in that stretch) with its seq, end time and role as it would be confirmed. Use it to find a seq for `--set-turn`. |
+
+Times are `mm:ss`, and minutes may go past 59 (`75:30`). A turn belongs to a
+range by its end time as the preview shows it, `[mm:ss]` cut to the second,
+and both ends are included. So a turn that starts before the range and ends
+inside it is swapped. A turn that starts inside and ends after it is not:
+fix such a turn with `--set-turn`. Overlapping ranges swap a turn once, not
+twice. A second `--set-turn` for the same turn replaces the first. A
+correction that does not fit the transcript is refused and nothing is
+recorded: a seq that is not there, a label the file pass never used, a range
+no turn ends in, a time not written `mm:ss`, or a range whose start is after
+its end.
+
+The corrections are kept in `role_corrections.json` in the session folder,
+so they survive re-runs. Confirming works out every turn's role afresh from
+the file pass's own role, in this order:
+
+1. the base role: from `--interviewer-label` if one is recorded, otherwise
+   the file pass's;
+2. with `--disputed voiceprint`, a turn the voiceprint disputed is flipped;
+3. a turn inside any swap range is flipped;
+4. with `--swap`, every turn is flipped;
+5. a turn given with `--set-turn` gets that role, whatever 1-4 said.
+
+So confirming twice, or again after a crash, gives the same roles. `--swap`
+and `--disputed` are not recorded: give them at `--confirm`. Before you
+confirm, the preview also takes them and shows what `--confirm` with them
+would write. Once confirmed, the preview shows the roles as confirmed, says
+so, and names `--undo` (while the audio is kept). Recording and
+confirming are separate runs: `--confirm` together with a correction flag is
+refused. `--confirm` checks the recorded corrections against the transcript
+again, so a hand-edited `role_corrections.json` that does not fit is refused
+and nothing is confirmed. `diarize-after` refuses to run while corrections are recorded,
+before anything is uploaded, because a new file pass numbers the turns
+afresh. Clear the corrections first.
+
+**Keeping the audio, and undoing a confirmation.** `--confirm --keep-audio`
+confirms without deleting `room.wav`. `confirm-speakers <session> --undo` then
+takes the confirmation back: the session is unconfirmed again, the recorded
+corrections stay, and the run names the `--swap`/`--disputed` the
+confirmation had, so you can give them again. Once `room.wav` is deleted,
+the confirmation is final and `--undo` refuses. To delete kept audio, run
+`confirm-speakers <session> --delete-audio`: it keeps the roles the session
+was confirmed with, whatever flags those were, and takes no other flag.
+(`--confirm` again with the same `--swap`/`--disputed` as before does the
+same; with different ones it is refused, because you meant to change the
+roles: `--undo` first.) Kept audio is a full recording of a real person, so
+delete it once the roles are right. `extract`, `extract --all`, `standing` and
+`prep` end with a reminder while any confirmed session still holds its
+recording: "N session(s) still hold their recording: <ids>. Delete it: python
+-m app confirm-speakers <session> --delete-audio". Session ids only.
+
+After an undo, the session is unconfirmed again everywhere: `extract`,
+`critique`, `prep`, the hub's transcript and the knowledge base treat it as
+before the first confirmation.
+
+**Facts of an undone session are hidden.** An imported recording's facts,
+rejections and demotions are shown only while its speakers are confirmed
+and its confirmed transcript is the one they were extracted from (every
+turn's seq, role and text, recorded as a fingerprint in `session.json` by
+`extract`). So after an undo they disappear from the coach, the hub, MCP,
+`prep`, `standing`, the tree and every other reader at once. They are not
+deleted: `context/facts.json` keeps them, and `forget` still removes them.
+
+- Confirm again with the same roles, and they come back as they were, with
+  no new extraction: they are exactly the facts those roles give.
+- Confirm with any other roles (a `--swap`, a corrected range or turn, the
+  other `--disputed` side), and they stay hidden until `extract <session>`
+  replaces them. `extract --all` offers such a session too.
+
+`--undo` and the next `--confirm` say which of these happened when the
+session was already extracted, and `standing` names every session whose
+facts are hidden, with how many and why. The hub's page for such an
+interview says its facts are hidden (how many, why, and the command that
+brings them back) rather than that it has none, and MCP `list_projects`
+gives the same line as the project's `hint`. A tree built from them reads as out
+of date ("The tree was built from claims of 1 interview no longer shown"),
+never as fresh. A live session (two streams) is never hidden, nor is a
+session whose folder is gone.
+
+The `confirm-speakers` preview also samples the whole recording, so you can
+spot a stretch where the labels are swapped: for every 3-minute window, the
+longest turn each side said in it, shown as `[mm:ss]` and the first words.
+A side that said nothing in a window is shown as `(said nothing in this
+window)`, and a window nobody spoke in is left out, so a 38-minute call gives
+about 13 windows of two lines each. Read down the list: if the lines under
+INTERVIEWER stop sounding like you for a stretch, that stretch is swapped. The
+preview also gives how often the role changes per minute. It does not judge
+any window itself; reading the lines is up to you. With corrections recorded,
+the preview lists them first, says how many turns now differ from the file
+pass, and every line below shows the corrected roles.
+
+To read the whole transcript before you confirm, run `render <session>`: an
+imported recording whose speakers are not confirmed yet renders the file
+pass's turns, with any recorded corrections applied, under a banner. The
+banner says the roles are not yet confirmed and how to confirm them. That is
+for reading only: `extract`, the hub and everything else that builds on the
+transcript still wait for the confirmation. A transcript you rendered this
+way is rendered again each time the speakers change: when you record or
+clear a correction, when you confirm, and when you `--undo`. So the banner
+and any swapped roles never outlive the change.
 
 An imported interview has no live record of which guide questions you asked,
 so `prep` reconstructs it from the transcript: each of your turns is matched
@@ -831,6 +1066,11 @@ All take `--project PATH` like the rest, and none calls a model unless noted.
   many were stated versus inferred, and which hypotheses they bore on.
 - **`standing [session]`**: where every hypothesis stands across all extracted
   interviews. Name a session to also see what that one interview moved.
+
+  Both end with one line when the opportunity tree does not cover the
+  claims: there is none yet, or "The tree doesn't include 1 newer interview
+  (...): run `python -m app synthesize`", or it is out of date for another
+  reason (a changed model, hypothesis or outcome). Nothing when it is fresh.
 - **`critique-questions <session>`**: bands YOUR OWN questions from the
   interview against the same Mom Test rubric the coach is held to, and writes
   `questions_critique.json` into the session. **This one calls the reasoning
@@ -880,15 +1120,17 @@ All take `--project PATH` like the rest, and none calls a model unless noted.
   words they share; each group is a candidate hypothesis. No model call; reads
   claims, never quotes. `--group model` groups by meaning instead, sharing
   `missed`'s cached grouping.
-- **`synthesize [--yes]`**: every interview read side by side, in one paid
-  call to the judge model, and the answer is the project's opportunity
-  solution tree (see "How the tree is built" below). It sends every claim
+- **`synthesize [--yes] [--model <id>]`**: every interview read side by side,
+  in one paid call to the synthesize model (`SYNTHESIZE_MODEL`, Claude
+  Sonnet 5.5 by default; see "Pointing the coach at a different model"),
+  and the answer is the project's opportunity solution tree (see "How the tree is built" below). It sends every claim
   (its text, interview id and hypothesis bearings), your hypothesis
   statements with their kind and parent, your outcome from `author` (or none:
   then the model proposes one and the tree marks it proposed) and, when an
   earlier tree exists, that tree's node labels and structure so the next one
   stays stable. Never a quote, a transcript, a falsifier or a criterion. It
-  prints, indented: the outcome; each opportunity with "heard in N of M
+  prints the interviews the tree was built from ("Built from 4 interviews:
+  ..."), then, indented: the outcome; each opportunity with "heard in N of M
   interviews" and single story, recurring or established; under it, its
   child opportunities and its solutions with their interview signal and
   untested assumptions; on every node the hypothesis it maps, the next story
@@ -901,7 +1143,10 @@ All take `--project PATH` like the rest, and none calls a model unless noted.
   target you pick, not to every node), what changed since the previous tree
   (added, removed, moved, renamed) and what the checks dropped from the
   model's answer. Without `--yes` it shows what it would send, a few
-  examples and the token estimate, and calls nothing. Cached in
+  examples and the token estimate, and calls nothing. It also warns, before
+  you pay, when an interview has no claim tied to any of your hypotheses
+  (often an extraction that missed them: re-extract it first) and when fewer
+  than 10 claims in the whole project bear on a hypothesis. Cached in
   `context/synthesis.json`: a re-run with no new claims, hypotheses or
   outcome costs nothing. The hub leads with it, under "Your opportunity
   tree", drawn top-down as Torres draws it (the outcome at the top, sibling
@@ -913,8 +1158,10 @@ All take `--project PATH` like the rest, and none calls a model unless noted.
   opportunity to fit its branch. For the interview you are viewing, each
   node is marked ▲ stronger, ▼ weaker, ◆ mixed or "new" by what that
   interview's claims did to it, and "Only what this interview changed"
-  hides the rest. When claims, hypotheses or the outcome have changed since
-  the build, the old tree stays on screen greyed, with a banner and
+  hides the rest. When claims, hypotheses, the outcome or the synthesize
+  model have changed since the build, the old tree stays on screen greyed,
+  with a banner naming the newer interviews it leaves out (or the model that
+  made it) and
   "Copy for your agent" / "Copy as a prompt"; the hub never calls a model,
   and it re-checks when you return to its tab. In Claude Code,
   `/discovery:synthesize` shows the cost first and rebuilds on your OK; run
@@ -972,7 +1219,8 @@ All take `--project PATH` like the rest, and none calls a model unless noted.
   (statement and falsifier, in your own words). Nothing changes until you
   press **Save hypotheses**. No model call; labels and counts, never quotes.
   Once `synthesize` has built a tree for the current claims, `tree` shows
-  that tree first (statuses and counts, no claims), then your own
+  that tree first (the interviews it was built from, then statuses and
+  counts, no claims), then your own
   classifications under "YOUR CLASSIFICATIONS", and the word-group
   candidates are left out: they are the fallback for a project with no
   synthesis.
@@ -1165,9 +1413,19 @@ Every health/trap condition is a named `event` record in `transcript.jsonl`
 | `recovered` | Real audio resumed after an `idle` period | Informational — no action needed |
 | `lagging` | The STT engine can't keep up; the capture queue is backing up | Usually a slow local engine or a network stall. Capture is never blocked — but segments may be delayed |
 | `dropped` | The queue overflowed and the oldest frame was discarded (carries a running count) | A sustained `lagging` condition turned into real data loss — switch to a faster engine (`--engine soniox`) or investigate the network |
-| `device-changed` | The Windows default output device changed mid-call (e.g. headphones plugged in) | One automatic re-open is attempted; check the next event for the outcome |
-| `reopened` | The automatic re-open after a `device-changed` succeeded | Informational |
-| `dead` | A stream's device changed and the one re-open attempt failed | That side has stopped capturing. Restart `python -m app start` |
+| `device-changed` | Only when devices are not followed (`APP_FOLLOW_DEVICES=0`, or Windows' audio state could not be read when the recording started): the Windows default output device changed mid-call (e.g. headphones plugged in) | One automatic re-open is attempted; check the next event for the outcome |
+| `reopened` | Only when devices are not followed (as above): the automatic re-open after a `device-changed` succeeded | Informational |
+| `dead` | A stream's device changed and the one re-open attempt failed, or its capture stopped on an error (the reason names it) | That side has stopped capturing. If it is your microphone, the overlay shows **MIC OFF**: click it to open the microphone again (your pinned one, or the default microphone; a microphone that failed is tried again after that click). Otherwise restart `python -m app start`. With devices following (the default), an unpinned side is restarted once by the recorder itself and this applies only if that fails; the advice to restart applies with `APP_FOLLOW_DEVICES=0` or to a pinned side |
+| `device-switched` | Devices following: a side moved to another device (side, old and new device, reason) | Informational; the overlay showed it as `MIC -> ...` / `CALL -> ...` |
+| `device-switch-failed` | Devices following: a side could not move to the new device (side, device, reason such as not-found, ambiguous, no-target, reload-timeout) | The old device keeps recording where it can; check the device is connected and enabled |
+| `device-warning` | Devices following: a side shows evidence of a fault (stalled, no-signal, muted or dead) | See the overlay table under "Devices during a recording" |
+| `device-warning-cleared` | The fault above ended. Real sound arrived on that side (detail has no reason; the transcript says e.g. "signal back"), or the side was opened afresh (a switch, MIC ON, an automatic re-open) with no sound heard yet (detail reason `reopened`; the transcript says "warning reset by re-opening <device>") | Informational; after a fresh open, a fault that persists is raised again within seconds |
+| `device-clash-kept` | The microphone was kept where it is because the headset's own microphone would cut the call's sound | Informational; see the Bluetooth headset exception |
+| `device-watch-unavailable` | Windows' audio state could not be read, so devices will not follow Windows | The recording continues on its starting devices |
+| `keepalive-move-failed` | The silent keep-alive stream could not follow the call side to its new output (side, device, reason) | Transcript only; the call side itself is reported separately |
+| `microphone` event with reason `device-switch-busy` | A MIC ON/OFF click was refused because a device switch held the lock for more than 5 seconds | Click again in a moment |
+| `microphone` event with reason `device-reload-hung` | A click was refused because a PortAudio device reload outlived its 10 s bound and nothing may open a stream until it returns | Wait; if it never returns, restart the recording |
+| `microphone` event with reason `device-restarted` | The recorder, not you, re-opened a microphone that had died | Informational |
 | `stream-failure` | An unhandled error inside one stream's worker thread | That side stopped; the other side and the session file are unaffected. Check the event's `error_type`/`message` |
 | `keepalive-warning` | The silent keep-alive render stream (second layer against the silent-loopback trap) failed to open | Not fatal — the pacer's own non-blocking read is still the primary mitigation |
 | `audio-retention-error` | `--retain-audio` was set but writing a WAV failed (e.g. disk full) | Retention is disabled for the rest of that session; capture and transcription are unaffected |

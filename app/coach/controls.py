@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Callable, Optional
 
+from app.coach.hand_mark import HandMarkWindow
 from app.coach.pipeline import EVENT_COACH_HIDDEN, SPEAKER_INTERVIEWEE, SuggestionPipeline
 from app.coach.skips import SkipLedger
 from app.control import COACH_MODE_MUTED, COACH_MODE_OFF, COACH_MODE_ON, coach_state_line
@@ -47,8 +48,16 @@ def make_control_handlers(
     hold: "Optional[SurveyDisplayHold]",
     broadcast: "Callable[[frozenset[str], frozenset[str]], None]",
     emit: "Callable[[str], None]",
+    hand_mark: "Optional[HandMarkWindow]",
 ) -> "tuple[Callable[[str], None], Callable[[str, str], None]]":
     """Returns `(on_coach, on_survey)` for `ControlChannel`.
+
+    `hand_mark` (2026-11-30, issue #28): when `survey asked` is accepted
+    (`app/coach/hand_mark.py`), the reporter of every `[coach-state]` line, and
+    told of every skip and unskip.
+    No default, on purpose: an interview that forgot it would refuse every
+    hand mark after a switch back on, silently. `None` (a test with no tracker)
+    falls back to "only while off" and a plain report.
 
     `broadcast(asked, skipped)` sends the next-question panel; `emit` prints a
     state line on stdout for the overlay. `pipeline`/`skip_ledger`/`hold` are
@@ -66,22 +75,55 @@ def make_control_handlers(
                 logger.info("coach command ignored: unknown action")
                 return
             pipeline.set_mode(mode)
-        emit(coach_state_line(pipeline.mode))
+        if hand_mark is not None:
+            hand_mark.report()
+        else:
+            emit(coach_state_line(pipeline.mode))
 
     def on_survey(action: str, question_id: str) -> None:
         if skip_ledger is None or hold is None:
             logger.info("survey command ignored: this interview has no coach")
             return
-        if action == "skip":
-            changed = skip_ledger.skip(question_id)
-        elif action == "unskip":
-            changed = skip_ledger.unskip(question_id)
+        if action == "asked":
+            # The operator's hand mark: recorded as asked, and shown at once
+            # rather than held for an answer. Accepted while the coach is OFF
+            # and after it comes back on until the question on screen moves on
+            # (`HandMarkWindow`), whatever the overlay last drew. A question
+            # already ticked is refused. The window reports a refusal to the
+            # overlay, which shows why; here it is logged.
+            if pipeline is None:
+                logger.info("hand-marked ask ignored: this interview has no coach")
+                return
+            if hand_mark is not None:
+                reason = hand_mark.mark(question_id, lambda: skip_ledger.mark_asked(question_id))
+            elif pipeline.mode != COACH_MODE_OFF:
+                reason = "the coach is not off"
+            else:
+                reason = None if skip_ledger.mark_asked(question_id) else "unknown or already marked"
+            if reason is not None:
+                logger.info("hand-marked ask ignored: %s", reason)
+                return
+            asked = hold.add_now(skip_ledger.asked_by_hand)
         else:
-            changed = False
-        if not changed:
-            return
+            if action == "skip":
+                changed = skip_ledger.skip(question_id)
+            elif action == "unskip":
+                changed = skip_ledger.unskip(question_id)
+            else:
+                changed = False
+            if not changed:
+                return
+            if hand_mark is not None:
+                # A skip moves the question on screen on: with the coach back
+                # on, `asked ›` goes. Its undo puts the window back the way
+                # that skip found it (`HandMarkWindow`).
+                if action == "skip":
+                    hand_mark.skipped(question_id)
+                else:
+                    hand_mark.unskipped(question_id)
+            asked = hold.asked_for_display()
         try:
-            broadcast(hold.asked_for_display(), skip_ledger.skipped)
+            broadcast(asked, skip_ledger.skipped)
         except Exception as exc:  # noqa: BLE001 -- the skip is recorded; only the panel lags
             logger.warning("survey broadcast after a skip failed error_type=%s", type(exc).__name__)
 

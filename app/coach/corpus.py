@@ -46,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, mo
 
 from app.coach.context import PROVENANCE_VALUES
 from app.session import evidence
+from app.session import fact_visibility
 from app.session.reader import read_session
 from app.session.store import TRANSCRIPT_FILENAME
 
@@ -630,6 +631,7 @@ def load_facts(
     *,
     sessions_root: "Optional[Path | str]",
     skipped_sink: "Optional[list[SkippedFact]]" = None,
+    include_hidden: bool = False,
 ) -> "tuple[Fact, ...]":
     """Reads `context/facts.json`. `sessions_root` is a REQUIRED keyword
     argument that is explicitly nullable, so a caller must consciously decide
@@ -648,7 +650,18 @@ def load_facts(
     validity) skip that one fact and append a `SkippedFact` instead of
     raising. File-level problems still raise in both modes: they mean
     corruption, not one stale item. Only the live `start` path passes a list
-    -- a stale past fact must never cost the operator a call."""
+    -- a stale past fact must never cost the operator a call.
+
+    **Hidden facts.** The facts of a session whose transcript is no longer
+    the one they were extracted from (an imported recording whose
+    confirmation was undone, or re-confirmed with other roles) are left out,
+    silently and not as skipped: `app/session/fact_visibility.py` has the
+    rule. This is the one place every reader of the corpus goes through, so
+    the coach, the hub, MCP, prep, standing and the tree cannot disagree about
+    it. Its sessions are looked up under `sessions_root` when given, else
+    beside `context_dir`. `include_hidden=True` is for the writer
+    (`corpus_store`) and `forget` only: they rewrite the file, and a row they
+    did not see would be lost."""
     path = Path(context_dir) / FACTS_FILENAME
     if not path.is_file():
         raise CorpusValidationError(f"{path} does not exist -- no facts have been extracted yet.")
@@ -662,6 +675,10 @@ def load_facts(
     items: "list[Fact]" = []
     seen_ids: "set[str]" = set()
     speakers_by_session: "dict[str, dict[int, str]]" = {}
+    hidden_by_session: "dict[str, bool]" = {}
+    visibility_root = (
+        Path(sessions_root) if sessions_root is not None else fact_visibility.default_sessions_root(context_dir)
+    )
     for index, entry in enumerate(raw):
         try:
             fact = Fact.model_validate(entry)
@@ -680,6 +697,12 @@ def load_facts(
                 continue
             raise CorpusValidationError(f"{path} item {fact.id!r} is a duplicate id.")
         seen_ids.add(fact.id)
+        if not include_hidden:
+            if fact.session_id not in hidden_by_session:
+                hidden_by_session[fact.session_id] = bool(
+                    fact_visibility.hidden_sessions(visibility_root, [fact.session_id]))
+            if hidden_by_session[fact.session_id]:
+                continue
         if sessions_root is not None:
             if fact.session_id not in speakers_by_session:
                 speakers_by_session[fact.session_id] = _real_segment_speakers(sessions_root, fact.session_id)

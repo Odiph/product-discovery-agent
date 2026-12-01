@@ -140,12 +140,12 @@ def _declared_string(node_dir: Path, key: str) -> "Optional[str]":
     return value if isinstance(value, str) else None
 
 
-PINNABLE_MODELS = ("extract", "judge")
+PINNABLE_MODELS = ("extract", "judge", "synthesize")
 
 
 def pinned_models(node_dir: Path) -> "dict[str, str]":
     """The models a node pins under `project.json`'s "models" object: only
-    "extract" and "judge", only non-empty strings. Anything else is dropped,
+    "extract", "judge" and "synthesize", only non-empty strings. Anything else is dropped,
     never raised, and the environment then decides. The committed demo pins
     the models its cached judgments were made with, so those caches stay
     fresh whatever this machine configures.

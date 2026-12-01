@@ -156,12 +156,17 @@
     return parts.join(" ");
   }
 
-  function numbers(summary, session) {
+  // `hidden`: the payload's `extraction.hidden`, so a hidden interview's
+  // empty summary is not read as one with no claims.
+  function numbers(summary, session, hidden) {
     if (!summary) {
       return session ? "The fact corpus could not be read, so there is nothing to count."
         : "No interview selected, so there is nothing to count.";
     }
-    if (!summary.fact_count) { return "No claims from this interview are in the corpus."; }
+    if (!summary.fact_count) {
+      return hidden ? "This interview's claims are hidden, so there is nothing to count."
+        : "No claims from this interview are in the corpus.";
+    }
     var touched = num(summary.hypotheses_touched);
     var split = [summary.evidence_facts + " evidence", summary.inference_facts + " inference"];
     var rest = summary.fact_count - num(summary.evidence_facts) - num(summary.inference_facts);
@@ -191,13 +196,21 @@
     "not-extracted": "Not extracted yet, so nothing on this page reflects this interview.",
     "no-facts-from-this-interview": "No claims from this interview are in the corpus.",
     "no-hypotheses": "No hypotheses yet, so no claim can bear on one.",
-    "unreadable": "The fact corpus could not be read."
+    "unreadable": "The fact corpus could not be read.",
+    // Said from `extraction.hidden` when the server sent it (see below).
+    "facts-hidden": "This interview's claims are hidden."
   };
 
   /** The line for the interview as a whole: the extraction banner's counts and what moved. */
   function interview(extraction, list, session) {
     if (!session) { return "No interview selected."; }
     if (!extraction) { return "The extraction status is not one this page knows."; }
+    if (extraction.status === "facts-hidden" && extraction.hidden) {
+      // A count and the server's reason only: no hidden claim is ever sent.
+      return plural(num(extraction.hidden.facts), "claim", "claims")
+        + (extraction.hidden.facts === 1 ? " from this interview is" : " from this interview are")
+        + " hidden (" + extraction.hidden.why + ").";
+    }
     if (extraction.status !== "extracted") {
       return EXTRACTION_TEXT[extraction.status] || "The extraction status is not one this page knows.";
     }

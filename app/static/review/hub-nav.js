@@ -266,7 +266,8 @@
     setLine("standings", lines.standings(s, data.session_id));
     setLine("add", lines.addHypothesis(s));
     setLine("coverage", lines.coverage(data.coverage));
-    setLine("numbers", lines.numbers(data.summary, data.session_id));
+    setLine("numbers", lines.numbers(data.summary, data.session_id,
+      data.extraction ? data.extraction.hidden || null : null));
     setLine("talk", lines.talk(data.talk_share));
     setLine("transcript", lines.transcript(data.transcript));
     setLine("interview", lines.interview(data.extraction, s, data.session_id));

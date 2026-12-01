@@ -43,6 +43,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from app.control import CAPTURE_STOPPED_REASON
+
 EVENT_MICROPHONE = "microphone"
 INTERVIEWER = "interviewer"
 
@@ -59,6 +61,11 @@ class OffWindow:
 
     began_at_s: float
     ended_at_s: "Optional[float]" = None
+    # True when the window began because the capture thread stopped on its own
+    # (`reason: capture-stopped`), not because the operator released the
+    # device. The audio clock stopped either way, so the correction is the
+    # same; only the report's count of RELEASES must leave these out.
+    capture_stopped: bool = False
 
     def paused_before(self, at_s: float) -> float:
         """Seconds of THIS window that had elapsed by `at_s`."""
@@ -75,23 +82,36 @@ def off_windows(records: "Iterable[Mapping[str, Any]]") -> "tuple[OffWindow, ...
     `enabled: true` does not close one that is not open. The control channel and
     the overlay can both issue a toggle, and a duplicate is a UI artefact rather
     than a second release of the device -- treating it as one would double-count
-    a pause that happened once."""
+    a pause that happened once.
+
+    An event carrying `error_type` is a toggle that FAILED: the device did not
+    move, so it neither opens nor closes a window. Read as a transition, a
+    failed "mic on" after a capture stopped (where a broken device is the likely
+    reason it fails) would close the window early and leave every later
+    interviewer figure inflated by the rest of the stretch."""
     windows: "list[OffWindow]" = []
     open_at: "Optional[float]" = None
+    open_capture_stopped = False
     for record in records:
         if record.get("kind") != "event" or record.get("event") != EVENT_MICROPHONE:
             continue
-        enabled = (record.get("detail") or {}).get("enabled")
+        detail = record.get("detail") or {}
+        if detail.get("error_type") is not None:
+            continue
+        enabled = detail.get("enabled")
         at_s = record.get("at_s")
         if not isinstance(at_s, (int, float)):
             continue
         if enabled is False and open_at is None:
             open_at = float(at_s)
+            open_capture_stopped = detail.get("reason") == CAPTURE_STOPPED_REASON
         elif enabled is True and open_at is not None:
-            windows.append(OffWindow(began_at_s=open_at, ended_at_s=float(at_s)))
+            windows.append(OffWindow(
+                began_at_s=open_at, ended_at_s=float(at_s), capture_stopped=open_capture_stopped,
+            ))
             open_at = None
     if open_at is not None:
-        windows.append(OffWindow(began_at_s=open_at))
+        windows.append(OffWindow(began_at_s=open_at, capture_stopped=open_capture_stopped))
     return tuple(windows)
 
 
@@ -107,6 +127,9 @@ class Correction:
     original: "tuple[float, ...]"
     windows: int
     total_off_s: float
+    # How many of `windows` began with the capture stopping on its own rather
+    # than with the operator's "mic off".
+    capture_stopped_windows: int = 0
 
     @property
     def applied(self) -> bool:
@@ -157,6 +180,7 @@ def correct_interviewer_latencies(
         corrected=tuple(corrected),
         original=tuple(original),
         windows=len(windows),
+        capture_stopped_windows=sum(1 for w in windows if w.capture_stopped),
         total_off_s=sum(
             (w.ended_at_s - w.began_at_s) for w in windows if w.ended_at_s is not None
         ),

@@ -49,7 +49,6 @@ reads the detail on their own machine, where the file is.
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -64,6 +63,8 @@ from app.mcp import mirror as mirror_mod
 from app.mcp import synthesis as synthesis_mod
 from app.coach import ost as ost_mod
 from app.coach import themes as themes_mod
+from app import session_reminders
+from app.session import fact_visibility
 from app.session import reader as session_reader
 
 # --- the seam this cut deliberately left open, now closed -----------------------------
@@ -416,24 +417,36 @@ def _next_step(path: str, *, repo_root: "Optional[Path]") -> "Optional[str]":
         sessions = ()
     if not sessions:
         return HINT_NO_INTERVIEWS.format(path=path)
-    claims = _claims_state(paths.context_dir)
+    claims, hidden_line = _claims_state(paths.context_dir, project=path)
     if claims == "unreadable":
         return HINT_FACTS_UNREADABLE.format(path=path)
+    if hidden_line is not None:
+        return hidden_line
     return None if claims == "some" else HINT_NOT_EXTRACTED.format(path=path)
 
 
-def _claims_state(context_dir: Path) -> str:
-    """"none" (no file, or an empty list), "some", or "unreadable"."""
-    path = context_dir / coach_corpus.FACTS_FILENAME
-    if not path.exists():
-        return "none"
+def _claims_state(context_dir: Path, *, project: str) -> "tuple[str, Optional[str]]":
+    """("none" | "some" | "unreadable", the hidden-facts line or None).
+
+    Counted as the fact tools read: "some" means `get_facts` would return
+    claims, so a node whose every fact is hidden (an undone or re-roled
+    import, `app/session/fact_visibility.py`) is "none" -- it was "some" while
+    this read `facts.json` raw, and the hint said nothing while every tool
+    returned no claims. The line is `standing`'s (`session_reminders`): which
+    sessions are hidden, why, and the command that brings them back. A corpus
+    the fact tools would refuse (malformed, or an item that is not a fact) is
+    "unreadable", as they report it."""
+    if not (context_dir / coach_corpus.FACTS_FILENAME).is_file():
+        return "none", None
     try:
-        facts = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "unreadable"
-    if not isinstance(facts, list):
-        return "unreadable"
-    return "some" if facts else "none"
+        everything = coach_corpus.load_facts(context_dir, sessions_root=None, include_hidden=True)
+        root = fact_visibility.default_sessions_root(context_dir)
+        hidden = fact_visibility.hidden_fact_counts(everything, root)
+    except Exception:  # noqa: BLE001 -- a hint never costs the listing
+        return "unreadable", None
+    shown = len(everything) - sum(n for n, _why in hidden.values())
+    line = session_reminders.hidden_facts_line(everything, root, project=project) if hidden else None
+    return ("some" if shown else "none"), line
 
 
 # --- get_survey -----------------------------------------------------------------------
@@ -936,6 +949,10 @@ _TOOL_ORDER: "tuple[tuple[str, str, dict[str, Any], Callable[..., dict[str, Any]
         "its 'corpus' is demo, real or undeclared. A demo node holds hand-authored "
         "demonstration claims that read exactly like customer research; undeclared means "
         "nobody has said either way, which is not the same as real. "
+        "A node's 'hint', when not null, is its one next step: record, extract, fix an unreadable "
+        "corpus, or bring back facts that are hidden (an imported interview whose speakers are no "
+        "longer confirmed, or whose roles changed since extraction: the fact tools return none of "
+        "them until the command it names is run). "
         "Start here -- every other tool takes one of these paths.",
         {"type": "object", "properties": {}, "additionalProperties": False},
         list_projects,

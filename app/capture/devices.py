@@ -33,7 +33,16 @@ _LOOPBACK_SUFFIX = " [Loopback]"
 class DeviceOpenError(Exception):
     """Raised when a capture device cannot be resolved or opened. The message
     always names the device and an actionable remedy -- this is a device the
-    user can fix from Windows Sound settings, not a bug report."""
+    user can fix from Windows Sound settings, not a bug report.
+
+    `record_reason` is the same failure for the session RECORD, when the
+    message says more than the record should: a list of every other device on
+    the machine is for the operator at the console, not for a transcript
+    people share (device names can carry a person's name)."""
+
+    def __init__(self, message: str, *, record_reason: "Optional[str]" = None) -> None:
+        super().__init__(message)
+        self.record_reason = record_reason if record_reason is not None else message
 
 
 @dataclass(frozen=True)
@@ -279,16 +288,39 @@ def resolve_capture_device_by_name(
     matches = exact or [d for d in side if any(wanted in n for n in _names(d))]
 
     if not matches:
-        raise DeviceOpenError(
-            f"No {side_label} device matches {name!r}. "
-            f"Available: {_offer(side)}."
-        )
+        found_none = f"No {side_label} device matches {name!r}."
+        raise DeviceOpenError(f"{found_none} Available: {_offer(side)}.", record_reason=found_none)
     if len(matches) > 1:
+        ambiguous = f"{name!r} matches {len(matches)} {side_label} devices and is ambiguous."
         raise DeviceOpenError(
-            f"{name!r} matches {len(matches)} {side_label} devices and is ambiguous -- "
-            f"name one of them exactly: {_offer(matches)}."
+            f"{ambiguous[:-1]} -- name one of them exactly: {_offer(matches)}.",
+            record_reason=ambiguous,
         )
     return matches[0]
+
+
+def resolve_render_device_by_name(pyaudio_module, pa, name: str) -> DeviceInfo:
+    """The one WASAPI OUTPUT device named exactly `name` (not its loopback):
+    where the keep-alive renders once the call side follows an endpoint other
+    than the default. Raises rather than guessing, like the capture lookups."""
+    found = [
+        info for info in _wasapi_devices(pyaudio_module, pa)
+        if info.get("name") == name
+        and int(info.get("maxOutputChannels", 0)) > 0
+        and not info.get("isLoopbackDevice", False)
+    ]
+    if len(found) != 1:
+        problem = "No output device" if not found else f"{len(found)} output devices"
+        raise DeviceOpenError(f"{problem} named {name!r} for the keep-alive stream.")
+    info = found[0]
+    return DeviceInfo(
+        index=int(info["index"]),
+        name=info["name"],
+        native_sample_rate=int(info["defaultSampleRate"]),
+        channels=int(info["maxOutputChannels"]),
+        is_loopback=False,
+        identity=f"render:{info['name']}",
+    )
 
 
 def _offer(devices: "Sequence[DeviceInfo]") -> str:

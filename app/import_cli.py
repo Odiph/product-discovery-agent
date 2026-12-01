@@ -60,6 +60,7 @@ def add_parser(subparsers, add_project_argument: Callable[[argparse.ArgumentPars
                         help="when the interview happened (default: the file's modified time, flagged as such)")
     parser.add_argument("--yes", action="store_true",
                         help="write the sessions and upload any recording; without it nothing is written or sent")
+    evidence_cli.add_no_voiceprint_argument(parser)
     add_project_argument(parser)
 
 
@@ -179,13 +180,27 @@ def run(args: argparse.Namespace, apply_project) -> int:
         ready.append((plan, metadata, started))
 
     total = len(ready) + len(recordings)
+    # Loaded once, here, so the dry run can say the model is missing and the
+    # real run can refuse before ANY session is written -- a folder's
+    # transcripts too, or its re-run would refuse them as duplicates.
+    embedder, voiceprint_reason = _load_voiceprint() if recordings else (None, "")
+    voiceprint_missing = bool(recordings) and embedder is None
+    refuses_for_voiceprint = voiceprint_missing and not args.no_voiceprint
     if not args.yes:
+        if voiceprint_missing:
+            waived = " (you passed --no-voiceprint, so it would go ahead)" if args.no_voiceprint else ""
+            print(f"\nNOTE: {evidence_cli.voiceprint_refusal(voiceprint_reason)}{waived}")
         if total:
             sent = ", nothing uploaded" if recordings else ""
             uploads = f" and upload {len(recordings)} recording(s)" if recordings else ""
-            print(f"\nNothing written{sent}. Re-run with --yes to import {total} interview(s) "
+            rerun = "--yes --no-voiceprint (or fetch the model, then --yes)" if refuses_for_voiceprint else "--yes"
+            print(f"\nNothing written{sent}. Re-run with {rerun} to import {total} interview(s) "
                   f"into {cfg.sessions_root}{uploads}.")
         return 1 if refused else 0
+    if refuses_for_voiceprint:
+        print(f"ERROR: {evidence_cli.voiceprint_refusal(voiceprint_reason)} Nothing was imported "
+              "and nothing was uploaded.", file=sys.stderr)
+        return 1
 
     project = f" --project {args.project}" if getattr(args, "project", None) else ""
     for plan, metadata, started in ready:
@@ -199,11 +214,20 @@ def run(args: argparse.Namespace, apply_project) -> int:
     if ready:
         print(f"Next: python -m app extract --all{project}")
     if recordings:
-        refused += _import_recordings(cfg.sessions_root, recordings, project)
+        refused += _import_recordings(cfg.sessions_root, recordings, project,
+                                      voiceprint=(embedder, voiceprint_reason),
+                                      allow_no_voiceprint=args.no_voiceprint)
     return 1 if refused else 0
 
 
-def _import_recordings(sessions_root: Path, recordings: list, project: str) -> int:
+def _load_voiceprint():
+    from app.stt import voiceprint
+
+    return voiceprint.load_embedder()
+
+
+def _import_recordings(sessions_root: Path, recordings: list, project: str, *,
+                       voiceprint: tuple, allow_no_voiceprint: bool) -> int:
     """Write each recording's session and run the file pass on it. Returns how
     many did not get all the way to a transcript."""
     from benchmark.engines import soniox_async
@@ -233,9 +257,13 @@ def _import_recordings(sessions_root: Path, recordings: list, project: str) -> i
                   "would not decode and were skipped -- the file may be damaged, and that part of the "
                   "interview will be missing from the transcript.")
         print(f"Imported {plan.file_name} as session {session_dir.name}; running the file pass.")
-        if evidence_cli.run_diarize_after(session_dir, client_factory=lambda: client) != 0:
+        if evidence_cli.run_diarize_after(session_dir, client_factory=lambda: client,
+                                          embedder_loader=lambda: voiceprint,
+                                          allow_no_voiceprint=allow_no_voiceprint) != 0:
+            waived = " --no-voiceprint" if allow_no_voiceprint else ""
             print(f"The file pass did not finish for {plan.file_name}. Its audio is kept in session "
-                  f"{session_dir.name}: retry with `python -m app diarize-after {session_dir.name}{project}`, "
+                  f"{session_dir.name}: retry with "
+                  f"`python -m app diarize-after {session_dir.name}{waived}{project}`, "
                   f"or drop it with `python -m app forget {session_dir.name}{project}`.", file=sys.stderr)
             failed += 1
             continue

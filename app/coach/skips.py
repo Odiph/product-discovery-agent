@@ -25,6 +25,7 @@ import threading
 from typing import Any, Iterable, Mapping, Sequence
 
 from app.coach.context import SurveyItem
+from app.coach.coverage import is_asked_by_hand, record_asked_by_hand
 from app.session.reader import read_session
 from app.session.store import SessionStore
 
@@ -58,15 +59,47 @@ def skipped_question_ids(records: "Iterable[Mapping[str, Any]]") -> "tuple[str, 
 
 
 class SkipLedger:
-    """The live skip set for one interview. Thread-safe: the control channel
-    writes from its own thread, broadcasts and the coach read from theirs."""
+    """The operator's own script actions for one interview: skips, and (since
+    2026-11-30) questions marked asked BY HAND while the coach was off, or
+    just back on (`app/coach/hand_mark.py` decides when).
+    Thread-safe: the control channel writes from its own thread, broadcasts
+    and the coach read from theirs.
+
+    A hand mark is not a skip. It is written as a `coverage-asked` event
+    flagged `by_hand` (`app/coach/coverage.py::record_asked_by_hand`), so the
+    detector's own replay and every post-call reader count it as asked; this
+    ledger only keeps the live set, because the detector's in-memory state is
+    written by the detector alone (D-04)."""
 
     def __init__(self, store: SessionStore, survey: "Sequence[SurveyItem]") -> None:
         self._store = store
         self._valid_ids = frozenset(item.id for item in survey)
         self._lock = threading.Lock()
-        replayed = skipped_question_ids(read_session(store.session_dir).records)
+        records = read_session(store.session_dir).records
+        replayed = skipped_question_ids(records)
         self._skipped = frozenset(q for q in replayed if q in self._valid_ids)
+        self._asked_by_hand = frozenset(
+            (record.get("detail") or {}).get("question_id")
+            for record in records
+            if record.get("kind") == "event" and is_asked_by_hand(record)
+            and (record.get("detail") or {}).get("question_id") in self._valid_ids
+        )
+
+    @property
+    def asked_by_hand(self) -> "frozenset[str]":
+        with self._lock:
+            return self._asked_by_hand
+
+    def mark_asked(self, question_id: str) -> bool:
+        """Records the operator's hand-marked ask. False, with no event, for an
+        id this survey does not have or one already marked."""
+        with self._lock:
+            if question_id not in self._valid_ids or question_id in self._asked_by_hand:
+                logger.info("hand-marked ask refused (unknown or already marked)")
+                return False
+            record_asked_by_hand(self._store, question_id)
+            self._asked_by_hand = self._asked_by_hand | {question_id}
+            return True
 
     @property
     def skipped(self) -> "frozenset[str]":

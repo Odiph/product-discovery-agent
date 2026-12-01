@@ -3,7 +3,7 @@ recording (one audio file, both voices) and `extract`.
 
     import <audio>      the audio is kept as room.wav; evidence pending
     diarize-after       file pass + voiceprint cross-check -> evidence.jsonl
-    confirm-speakers    the operator says who is who; room.wav deleted
+    confirm-speakers    the operator says who is who (app/confirm_speakers_cli.py)
     extract             refuses until confirmed, then reads evidence.jsonl
 """
 
@@ -14,11 +14,9 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-from app.session import evidence as ev
+from app import confirm_speakers_cli
 
 ASYNC_ENGINE_NAME = "soniox-async-diarized"
-PREVIEW_PER_ROLE = 4
-PREVIEW_TEXT_CHARS = 110
 LOW_COVERAGE = 0.8
 
 
@@ -32,38 +30,52 @@ def add_parsers(subparsers, add_project_argument: Callable[[argparse.ArgumentPar
         ),
     )
     diarize.add_argument("session", help="Session id or a full path to a session directory")
+    add_no_voiceprint_argument(diarize)
     add_project_argument(diarize)
 
-    confirm = subparsers.add_parser(
-        "confirm-speakers",
-        help=(
-            "Imported recordings: show who said what after `diarize-after`, and confirm it "
-            "(deletes the kept audio). Without --confirm it only shows."
-        ),
+    confirm_speakers_cli.add_parser(subparsers, add_project_argument)
+
+
+def add_no_voiceprint_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-voiceprint", action="store_true",
+        help="run the file pass even though the voiceprint model is missing: roles are then the raw "
+             "engine labels, with nothing to catch a stretch where they flip (without this flag a "
+             "missing model stops the command before anything is uploaded)",
     )
-    confirm.add_argument("session", help="Session id or a full path to a session directory")
-    confirm.add_argument("--confirm", action="store_true", help="record the confirmation (otherwise only show)")
-    confirm.add_argument("--swap", action="store_true",
-                         help="the first voice was NOT you: exchange interviewer and interviewee everywhere")
-    confirm.add_argument("--disputed", choices=(ev.DISPUTED_KEEP_LABEL, ev.DISPUTED_VOICEPRINT),
-                         help="for turns the voiceprint disputed: keep the file pass's label, or side with the voiceprint")
-    add_project_argument(confirm)
 
 
-def run_diarize_after(session_dir: Path, *, client_factory=None, embedder_loader=None, enrol_s=None) -> int:
+def voiceprint_refusal(reason: str) -> str:
+    """Why the file pass will not run without the voiceprint, and the two ways on."""
+    return (
+        f"the voiceprint model is not available ({reason}). Without it nothing checks the file "
+        "pass's speaker labels, and on a real recording they can flip for whole stretches. "
+        "Run `python -m app fetch-voiceprint-model` once (about 25 MB), then run this again; "
+        "or pass --no-voiceprint to go ahead without the check."
+    )
+
+
+def run_diarize_after(session_dir: Path, *, client_factory=None, embedder_loader=None, enrol_s=None,
+                      allow_no_voiceprint: bool = False) -> int:
     from app.stt import evidence_pass, voiceprint
     from benchmark.engines import soniox_async
 
     client_factory = client_factory or soniox_async.SonioxAsyncClient.from_env
     embedder_loader = embedder_loader or voiceprint.load_embedder
+    # The model is checked first, before the client is even built: a refusal
+    # here must come before anything could be uploaded or billed.
+    embedder, reason = embedder_loader()
+    if embedder is None and not allow_no_voiceprint:
+        print(f"ERROR: {voiceprint_refusal(reason)} Nothing was uploaded.", file=sys.stderr)
+        return 1
     try:
         client = client_factory()
     except soniox_async.SonioxAsyncConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    embedder, reason = embedder_loader()
     if embedder is None:
-        print(f"WARNING: voiceprint check off ({reason}); no turn can be flagged as disputed.", file=sys.stderr)
+        print(f"WARNING: voiceprint check off (--no-voiceprint; {reason}); no turn can be flagged as disputed.",
+              file=sys.stderr)
 
     print("Uploading the recording for the file pass (the vendor copy is deleted afterwards)...")
     try:
@@ -97,49 +109,5 @@ def run_diarize_after(session_dir: Path, *, client_factory=None, embedder_loader
     return 0
 
 
-def run_confirm_speakers(session_dir: Path, args: argparse.Namespace) -> int:
-    try:
-        preview = ev.speaker_preview(session_dir, per_role=PREVIEW_PER_ROLE)
-    except ev.EvidenceStateError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-    if not args.confirm:
-        _print_preview(preview)
-        print("\nNothing changed. If the first voice was you (the consent line), confirm with:")
-        flags = f" --disputed {ev.DISPUTED_KEEP_LABEL}|{ev.DISPUTED_VOICEPRINT}" if preview["disputed"] else ""
-        print(f"  python -m app confirm-speakers {session_dir.name} --confirm{flags}")
-        print("If it was the other person, add --swap.")
-        return 0
-    try:
-        decision = ev.confirm_speakers(session_dir, swap=args.swap, disputed=args.disputed)
-    except ev.EvidenceStateError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-    if decision.get("finished_cleanup"):
-        print("Speakers were already confirmed; the audio left by an interrupted run is now deleted.")
-        return 0
-    print(
-        f"Speakers confirmed (swapped: {'yes' if decision['swapped'] else 'no'}; "
-        f"{decision['disputed_turns']} disputed turn(s) went to the {decision['disputed']} side). "
-        f"Kept audio deleted."
-    )
-    print(f"Next: python -m app extract {session_dir.name}")
-    return 0
-
-
-def _print_preview(preview: "dict[str, list[dict]]") -> None:
-    for role in ("interviewer", "interviewee"):
-        label = "INTERVIEWER (should be you)" if role == "interviewer" else "INTERVIEWEE"
-        print(f"\n{label}:")
-        for turn in preview[role]:
-            print(_line(turn))
-    if preview["disputed"]:
-        print(f"\nDISPUTED by the voiceprint ({len(preview['disputed'])}), shown with the file pass's role:")
-        for turn in preview["disputed"]:
-            print(f"{_line(turn)}   [{turn['speaker']}]")
-
-
-def _line(turn: dict) -> str:
-    minutes, seconds = divmod(int(turn["audio_end_s"]), 60)
-    text = turn["text"] if len(turn["text"]) <= PREVIEW_TEXT_CHARS else turn["text"][:PREVIEW_TEXT_CHARS - 1] + "…"
-    return f"  [{minutes:02d}:{seconds:02d}] {text}"
+def run_confirm_speakers(session_dir: Path, args: argparse.Namespace, *, context_dir=None) -> int:
+    return confirm_speakers_cli.run(session_dir, args, context_dir=context_dir)

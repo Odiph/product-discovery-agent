@@ -21,12 +21,13 @@ before this phase; the only structural change to the run loop is
 or by full path) and writes a readable, speaker-labelled, time-ordered
 transcript document into the session directory (SESS-03).
 
-Exactly ONE `pyaudiowpatch.PyAudio()` instance is constructed per invocation
+Exactly ONE `pyaudiowpatch.PyAudio()` instance is LIVE at a time
 (`construct_pyaudio()` below is the only call site in `app/` outside tests --
 phase_specification S13, enforced by a standing source-scan gate in
 test_windows_traps.py). Both streams, the keep-alive render stream, and
 device re-resolution after a change all share it; nothing ever constructs a
-second one.
+second one beside it. The device follower may replace it -- terminate, then
+construct -- when the call moves to a device it never listed; see `PaRef`.
 """
 
 from __future__ import annotations
@@ -58,16 +59,23 @@ from app.control import (
     COACH_MODES,
     ControlChannel,
     MicrophoneState,
-    coach_state_line,
-    microphone_state_line,
+    MicrophoneToggle,
 )
+from app.capture.device_follow_wiring import (
+    PendingEvents,
+    keepalive_render_device,
+    open_follower,
+    restart_call_side,
+    start_follower,
+    supervisor_device_resolver,
+)
+from app.capture.device_follower import DeviceFollower, PaRef
 from app.capture.devices import (
     DeviceInfo,
     DeviceOpenError,
     resolve_capture_device_by_name,
     resolve_default_input_device,
     resolve_default_loopback_device,
-    resolve_default_render_device,
 )
 from app.capture.keepalive import KeepAliveStream
 from app.capture.precheck import (
@@ -78,6 +86,7 @@ from app.capture.precheck import (
 )
 from app.capture.stream import CaptureStream
 from app.capture.supervisor import StreamSupervisor
+from app.capture.system_audio import open_system_audio
 from app.coach import context as coach_context
 from app.coach import corpus as coach_corpus
 from app.coach import corpus_store as coach_corpus_store
@@ -100,8 +109,11 @@ from app import (
     coverage_cli, demo_cli, setup_cli, evidence_cli, extract_all as extract_all_mod, import_cli, kb_cli, mirror_cli, missed_cli,
     prep_cli, process_cli, themes_cli, tree_cli,
 )
+from app import session_reminders
 from app import synthesis_cli
+from app import synthesis_next
 from app.session import evidence as evidence_mod
+from app.session import fact_visibility
 from app.session import forget as forget_mod
 from app.session.audio_writer import AudioWriter
 from app.session.participant import PARTICIPANT_KEY, normalize_participant
@@ -111,6 +123,7 @@ from app.session.feed_watch import FeedWatch, FeedWatchConfig
 from app.session.store import SegmentRecord, SessionStore, create_session_dir
 from app.stt.live import (
     EngineNotReadyError,
+    StreamingEngine,
     StreamWorker,
     UnknownEngineError,
     get_engine,
@@ -122,6 +135,7 @@ from app.web import review as web_review
 from app.web import server as web_server
 from app.web.hub import ConnectionHub, survey_payload
 from app.coach.controls import make_control_handlers
+from app.coach.hand_mark import HandMarkWindow
 from app.coach.skips import SkipLedger
 from app.web.survey_hold import SurveyDisplayHold
 from app.web.join import create_join
@@ -230,7 +244,13 @@ def construct_pyaudio() -> "pyaudio.PyAudio":
     stream, and device re-resolution after a change all reuse this same
     instance -- reopen the *stream*, never the API. See
     test_windows_traps.py's source-scan gate, which asserts this is the
-    only construction site in `app/` outside tests."""
+    only construction site in `app/` outside tests.
+
+    The one exception (2026-11-30, device-follow engine): when the call moves
+    to a device this instance never listed, the device follower TERMINATES it
+    and calls this again on a fresh short-lived thread (ruling R6), never
+    concurrently with a live instance. That is why everything after session
+    start reads the instance through `PaRef`."""
     return pyaudio.PyAudio()
 
 
@@ -402,8 +422,15 @@ def _survey_broadcast_callback(
     survey: "Sequence[SurveyItem]",
     hold_provider: "Callable[[], Optional[SurveyDisplayHold]]",
     skipped_provider: "Callable[[], frozenset[str]]",
+    *,
+    hand_asked_provider: "Callable[[], frozenset[str]]" = frozenset,
 ) -> "Callable[[CoverageState], None]":
-    """Builds the `on_change` callback `CoverageDetector` invokes from its OWN
+    """`hand_asked_provider` (2026-11-30): the questions the operator marked
+    asked by hand (coach off or just back on). The detector's own state never holds
+    them (D-04), so without them here a later match would put a hand-marked
+    question back on the panel.
+
+    Builds the `on_change` callback `CoverageDetector` invokes from its OWN
     worker thread when a survey question moves to `asked`.
 
     **This no longer broadcasts on every change, and that is the point.** The
@@ -427,11 +454,12 @@ def _survey_broadcast_callback(
     `hub.survey_payload()`'s own docstring."""
 
     def _on_change(state: "CoverageState") -> None:
+        asked = state.asked | hand_asked_provider()
         hold = hold_provider()
         if hold is None:
-            _schedule_survey_broadcast(loop, hub, store, survey, state.asked, skipped_provider())
+            _schedule_survey_broadcast(loop, hub, store, survey, asked, skipped_provider())
             return
-        to_show = hold.note_coverage_change(state.asked)
+        to_show = hold.note_coverage_change(asked)
         if to_show is None:
             return
         _schedule_survey_broadcast(loop, hub, store, survey, to_show, skipped_provider())
@@ -477,6 +505,24 @@ class StreamPair:
     worker: StreamWorker
     supervisor: StreamSupervisor
     audio_writer: Optional[AudioWriter] = None
+
+
+def _engine_for(engines: "Mapping[str, StreamingEngine]", speaker: str, engine_name: str) -> "StreamingEngine":
+    """The STT engine for one side: the one resolved at start, or -- for the
+    microphone a `--only interviewee` run adds mid-interview -- a new one of
+    the SAME engine, pre-flighted before it is used.
+
+    `start` resolves engines only for the sides it opens, so building the
+    interviewer pair later looked it up in a dict that never had it: "mic on"
+    on a one-sided run failed with `KeyError` (found 2026-11-30). The
+    pre-flight is the same check start ran; it raises `EngineNotReadyError`,
+    which the microphone toggle reports as a failed add, never a crash."""
+    engine = engines.get(speaker)
+    if engine is not None:
+        return engine
+    engine = get_engine(engine_name)
+    preflight_engines([engine])
+    return engine
 
 
 def _apply_project(cfg: "config_mod.AppConfig", args: argparse.Namespace) -> "config_mod.AppConfig":
@@ -695,9 +741,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Record with no coach at all -- no brief or survey is loaded, no next "
-            "question is derived and no suggestion is generated. For an interview "
-            "filed under a project that does not exist yet (projects/_unfiled), "
-            "where there is nothing to ground a coach in."
+            "question is derived and no suggestion is generated. Works for any "
+            "--project, filed or unfiled: a filed project's brief, survey and "
+            "hypotheses still apply afterwards (extract, synthesize, prep, hub). "
+            "To keep the script on screen with nothing sent to the AI, use "
+            "--coach-start off instead (what the overlay does)."
         ),
     )
     start.add_argument(
@@ -727,7 +775,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=COACH_MODE_ON,
         help=(
             "the coach's mode when the interview starts (default: on); off makes no "
-            "model call at all, and the script panel pauses until it is turned on"
+            "model call at all: the script panel stops moving on by itself and is "
+            "stepped through by hand (the overlay's asked and skip) until the coach "
+            "is turned on. Speech still goes to the transcription service"
         ),
     )
     start.add_argument(
@@ -985,7 +1035,9 @@ def _device_pin(args, speaker: str) -> "Optional[str]":
     return os.environ.get(f"APP_{speaker.upper()}_DEVICE") or None
 
 
-def _side_resolver(speaker: str, *, pin: "Optional[str]") -> "Callable[[Any], DeviceInfo]":
+def _side_resolver(
+    speaker: str, *, pin: "Optional[str]", follower: "Optional[DeviceFollower]" = None,
+) -> "Callable[[Any], DeviceInfo]":
     """How ONE side's capture device is chosen -- the only place in this module
     where a default resolver may be named.
 
@@ -1003,14 +1055,42 @@ def _side_resolver(speaker: str, *, pin: "Optional[str]") -> "Callable[[Any], De
     and a pin cannot be honoured by some of them.
 
     `test_capture_device_pin_seams.py` pins this structurally by asserting no
-    other function in this module names a default resolver."""
+    other function in this module names a default resolver.
+
+    With the device follower (2026-11-30, device-follow engine) an UNPINNED
+    side asks the follower: the device the call is using, falling back to the
+    default resolver itself when the rules name nothing it can map (ruling R9).
+    A pinned side never does -- a terminal pin never falls back, and the
+    follower follows Windows."""
     is_loopback = speaker == SPEAKER_INTERVIEWEE
     if pin:
         return lambda pa: resolve_capture_device_by_name(
             pyaudio, pa, pin, is_loopback=is_loopback
         )
+    if follower is not None:
+        return lambda pa: follower.resolve(speaker, pa)
     default = resolve_default_loopback_device if is_loopback else resolve_default_input_device
     return lambda pa: default(pa)
+
+
+# Stands in for a lazily built microphone's device while a device follower
+# runs: the pair is built without touching PortAudio, and the first "mic on"
+# opens whatever the follower resolves under the switch lock. Never opened.
+_UNOPENED_MIC = DeviceInfo(
+    index=-1, name="(microphone not opened yet)", native_sample_rate=16000,
+    channels=1, is_loopback=False, identity="unopened-microphone",
+)
+
+
+def _device_resolvers(
+    args, follower: "Optional[DeviceFollower]",
+) -> "dict[str, Callable[[Any], DeviceInfo]]":
+    """One resolver per side, each through `_side_resolver`, for every seam
+    that chooses a device for the rest of the run."""
+    return {
+        speaker: _side_resolver(speaker, pin=_device_pin(args, speaker), follower=follower)
+        for speaker in ALL_SPEAKERS
+    }
 
 
 def _resolve_devices(
@@ -1092,20 +1172,54 @@ def _load_coach_context(
 
 
 def _gated_by_coach_mode(
-    submit: "Callable[[Any], None]", mode_provider: "Callable[[], str]"
+    submit: "Callable[[Any], None]", mode_provider: "Callable[[], str]",
+    sharing: "Optional[Any]" = None,
 ) -> "Callable[[Any], None]":
     """`submit`, except while the coach is OFF (2026-11-28, the user: off is
     "truly off"). The script tracker asks the model whether each interviewer
     segment asked a survey question; with the coach off that is speech sent to
     the model, so the segment is not passed on and the script panel pauses.
-    Muted still runs (and bills) the coach, so it still runs the tracker."""
+    Muted still runs (and bills) the coach, so it still runs the tracker.
+
+    `sharing` (2026-11-30, issue #28, re-audit I-1): the pipeline's
+    `SharingFilter`. Every segment is shown to it, off or not, so it knows
+    where each next one began; one that may have begun while the coach was off
+    is not passed on either, even once the coach is back on.
+
+    A segment passed on no longer closes the hand-mark window (2026-11-30):
+    echo of the interviewee on the interviewer's microphone closed it within
+    seconds. A tracker MATCH does, through `_coverage_change_callback`."""
 
     def _submit(record: Any) -> None:
-        if mode_provider() == COACH_MODE_OFF:
+        shared = sharing.note_segment(record) if sharing is not None else True
+        if mode_provider() == COACH_MODE_OFF or not shared:
             return
         submit(record)
 
     return _submit
+
+
+def _coverage_change_callback(
+    hand_mark_provider: "Callable[[], Optional[HandMarkWindow]]",
+    broadcast: "Optional[Callable[[CoverageState], None]]",
+) -> "Callable[[CoverageState], None]":
+    """The `CoverageDetector`'s `on_change`: the tracker recorded an ask.
+
+    The question on screen has moved on, so the hand-mark window closes
+    (`app/coach/hand_mark.py`, 2026-11-30: on ANY match, not only the question
+    on screen), then the panel's own callback runs (`None` under `--no-serve`,
+    with no hub; the window still closes). `hand_mark_provider` is late-binding:
+    the window is built after the detector, and a change cannot arrive before
+    the detector is started."""
+
+    def _on_change(state: "CoverageState") -> None:
+        window = hand_mark_provider()
+        if window is not None:
+            window.question_moved()
+        if broadcast is not None:
+            broadcast(state)
+
+    return _on_change
 
 
 def _skipped_facts_warning(skipped: "Sequence[coach_corpus.SkippedFact]") -> str:
@@ -1363,18 +1477,74 @@ async def _async_main(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    pa = construct_pyaudio()
+    # The ONE holder of the live PortAudio from here on. The device follower
+    # rebuilds PortAudio when the call moves to a device it never listed, and
+    # terminates the old instance: everything below that opens or lists a
+    # device reads `pa_ref.pa` at that moment, never a `pa` captured earlier.
+    pa_ref = PaRef(pa)
+
+    # The device follower (2026-11-30, device-follow engine): each side follows
+    # the device the call is using. Built BEFORE the devices are resolved, so
+    # the session-start choice is already its choice (ruling R3). It records
+    # into `follow_events` until the session store exists. With no Windows
+    # Core Audio here (or `APP_FOLLOW_DEVICES=0`) it is None and every seam
+    # below runs exactly as it did before it existed.
+    pinned_sides = frozenset(speaker for speaker in ALL_SPEAKERS if _device_pin(args, speaker))
+    watch_side = SPEAKER_INTERVIEWEE if SPEAKER_INTERVIEWEE in speakers else SPEAKER_INTERVIEWER
+    follow_events = PendingEvents()
+    # Set further down, before any capture starts; the follower reads the
+    # operator's intent from it (ruling R13) and restarts a dead mic through it.
+    microphone_toggle: "Optional[MicrophoneToggle]" = None
+    pairs: list[StreamPair] = []
+
+    def _emit_line(line: str) -> None:
+        print(line, flush=True)
+
+    def _restart_followed_side(speaker: str, device: "DeviceInfo") -> None:
+        """The follower restarting a DEAD side on its target (ruling R10). It
+        holds the switch lock already: neither branch may take it."""
+        if speaker == SPEAKER_INTERVIEWER:
+            if microphone_toggle is None:
+                raise RuntimeError("the microphone control is not built yet")
+            microphone_toggle.restart_for_follower(device)
+            return
+        restart_call_side(next(p for p in pairs if p.speaker == speaker), device)
+
+    follower = open_follower(
+        enabled=cfg.follow_devices, open_system=open_system_audio, store=follow_events,
+        emit=_emit_line, console=lambda line: print(line, file=sys.stderr, flush=True),
+        side=watch_side, pinned=pinned_sides, pa_ref=pa_ref, construct=construct_pyaudio,
+        pyaudio_module=pyaudio,
+        mic_is_on=lambda: microphone_toggle is not None and microphone_toggle.wanted,
+        restart_side=_restart_followed_side,
+    )
+    # The watch registers BEFORE any device is resolved: if it cannot, this
+    # run takes the path it had before the follower existed from the very
+    # first device choice, so nothing changes device mid-interview because
+    # the choosers changed hands. Ticking with nothing attached does nothing.
+    if follower is not None and not start_follower(
+        follower, store=follow_events, emit=_emit_line,
+        console=lambda line: print(line, file=sys.stderr, flush=True),
+        side=watch_side, pinned=pinned_sides,
+    ):
+        follower = None
+
+    def _abandon_start() -> None:
+        """A start refused before the interview begins: nothing is recording,
+        so the follower (if any) stops and PortAudio goes."""
+        if follower is not None:
+            follower.stop()
+        pa.terminate()
+
     # Built ONCE, before any device is opened, and used by every seam that
     # chooses a device for the rest of the run -- see `_side_resolver`.
-    device_resolvers = {
-        speaker: _side_resolver(speaker, pin=_device_pin(args, speaker))
-        for speaker in ALL_SPEAKERS
-    }
+    device_resolvers = _device_resolvers(args, follower)
 
-    pa = construct_pyaudio()
     try:
         devices = _resolve_devices(pa, speakers, resolvers=device_resolvers)
     except DeviceOpenError as exc:
-        pa.terminate()
+        _abandon_start()
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     for speaker, device in devices.items():
@@ -1395,7 +1565,7 @@ async def _async_main(args: argparse.Namespace) -> int:
                 pyaudio_module=pyaudio, pa=pa, devices=devices, cfg=cfg
             )
         except DeviceOpenError as exc:
-            pa.terminate()
+            _abandon_start()
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         print_self_test_report(self_test)
@@ -1419,7 +1589,7 @@ async def _async_main(args: argparse.Namespace) -> int:
                 "transcript once people are talking."
             )
             if getattr(args, "require_live_audio", False):
-                pa.terminate()
+                _abandon_start()
                 print(f"ERROR: {message} Refusing to start (--require-live-audio).", file=sys.stderr)
                 return 1
             print(f"WARNING: {message}", file=sys.stderr)
@@ -1428,6 +1598,7 @@ async def _async_main(args: argparse.Namespace) -> int:
 
     session_dir = create_session_dir(cfg.sessions_root)
     store = SessionStore(session_dir)
+    follow_events.bind(store)
     _record_skipped_facts(store, skipped_facts)
     metadata = _session_metadata(
         devices,
@@ -1494,6 +1665,8 @@ async def _async_main(args: argparse.Namespace) -> int:
 
     coverage_detector: Optional[CoverageDetector] = None
     suggestion_pipeline: Optional[SuggestionPipeline] = None
+    # When `asked ›` is accepted (app/coach/hand_mark.py); built with the pipeline.
+    hand_mark_window: Optional[HandMarkWindow] = None
     turn_trigger: Optional[TurnTrigger] = None
     # The next-question panel's display policy (app/web/survey_hold.py). Assigned
     # immediately after the detector below, because it is seeded from the
@@ -1522,7 +1695,10 @@ async def _async_main(args: argparse.Namespace) -> int:
             # equality, for the reason gate 26's comment gives at length --
             # `on_change` has a compatibility default, which is precisely the
             # shape that let `hypotheses` go unpassed and unnoticed.
-            on_change=(
+            # A match also closes the hand-mark window (app/coach/hand_mark.py),
+            # hub or no hub; late-binding: the window is built below.
+            on_change=_coverage_change_callback(
+                lambda: hand_mark_window,
                 # `lambda: survey_display_hold` is late-binding on purpose: the
                 # hold is built from this detector's replayed state on the very
                 # next line, and a coverage change cannot arrive before
@@ -1531,9 +1707,16 @@ async def _async_main(args: argparse.Namespace) -> int:
                     loop, hub, store, coach_survey, lambda: survey_display_hold,
                     # Late-binding like the hold: the ledger is built next.
                     lambda: skip_ledger.skipped if skip_ledger is not None else frozenset(),
+                    hand_asked_provider=(
+                        lambda: skip_ledger.asked_by_hand if skip_ledger is not None else frozenset()
+                    ),
                 )
-                if hub is not None else None
+                if hub is not None else None,
             ),
+            # Read only (D-04 holds): questions marked asked by hand while the
+            # coach was off leave the candidates the tracker listens for.
+            # Late-binding like the hold: the ledger is built next.
+            also_asked=lambda: skip_ledger.asked_by_hand if skip_ledger is not None else frozenset(),
         )
         survey_display_hold = SurveyDisplayHold(
             initial_asked=coverage_detector.state.asked
@@ -1567,7 +1750,12 @@ async def _async_main(args: argparse.Namespace) -> int:
             # project has none, which leaves every prompt byte-identical.
             knowledge=coach_knowledge,
             session_start_grounding_s=coach_context_load_s,
-            coverage_state_provider=lambda: coverage_detector.state,
+            # With the operator's hand-marked asks (coach off, 2026-11-30): the
+            # detector's own state never holds them (D-04), and a coach turned
+            # back on must not advance to a question already asked.
+            coverage_state_provider=lambda: CoverageState(
+                asked=coverage_detector.state.asked | skip_ledger.asked_by_hand
+            ),
             # The operator's skips, so the coach stops advancing to a question
             # already answered (app/coach/skips.py).
             skipped_provider=lambda: skip_ledger.skipped,
@@ -1602,12 +1790,26 @@ async def _async_main(args: argparse.Namespace) -> int:
                 if hub is not None else None
             ),
         )
+        # When the operator may mark the question on screen asked by hand
+        # (`app/coach/hand_mark.py`, 2026-11-30): while off, and after the
+        # coach comes back on until the question on screen moves on.
+        # Replayed from the record AFTER the pipeline closed a resumed
+        # session's open off stretch, like the pipeline's own sharing filter.
+        hand_mark_window = HandMarkWindow.replayed(
+            read_session(store.session_dir).records,
+            mode_provider=lambda: suggestion_pipeline.mode,
+            emit=lambda line: print(line, flush=True),
+            # Ticked by the tracker or by hand: either refuses a hand mark.
+            already_asked=lambda: coverage_detector.state.asked | skip_ledger.asked_by_hand,
+        )
         coach_start = getattr(args, "coach_start", COACH_MODE_ON)
         if coach_start != COACH_MODE_ON:
             # BEFORE the worker starts, so an "off" start never makes one call.
-            # The line tells the overlay the mode the interview actually reached.
-            reached = suggestion_pipeline.set_mode(coach_start, at_start=True)
-            print(coach_state_line(reached), flush=True)
+            suggestion_pipeline.set_mode(coach_start, at_start=True)
+        if coach_start != COACH_MODE_ON or hand_mark_window.is_open:
+            # The line tells the overlay the mode the interview actually
+            # reached, and whether asked › stays (a resumed session).
+            hand_mark_window.report()
         suggestion_pipeline.start()
         # `turn+3s`, decided by `benchmark/eval/trigger_sim.py` over the real
         # 26-minute transcript: 71 cycles against every-segment's 184, and 81%
@@ -1624,8 +1826,14 @@ async def _async_main(args: argparse.Namespace) -> int:
     keepalive: Optional[KeepAliveStream] = None
     if cfg.keepalive_enabled and SPEAKER_INTERVIEWEE in devices:
         try:
-            render_device = resolve_default_render_device(pa)
-            keepalive = KeepAliveStream(pyaudio, pa, render_device)
+            # With the follower: the call side's own output, and it moves with it.
+            render_device = keepalive_render_device(
+                pyaudio, pa_ref.pa, follower=follower, call_device=devices[SPEAKER_INTERVIEWEE],
+                warn=lambda reason: store.append_event(
+                    event="keepalive-warning", detail={"reason": reason}
+                ),
+            )
+            keepalive = KeepAliveStream(pyaudio, pa_ref.pa, render_device)
             keepalive.start()
             if not keepalive.opened:
                 store.append_event(event="keepalive-warning", detail={"reason": keepalive.warning})
@@ -1652,7 +1860,13 @@ async def _async_main(args: argparse.Namespace) -> int:
     def _feed_watch_elapsed() -> float:
         return time.monotonic() - feed_watch_origin
 
-    pairs: list[StreamPair] = []
+    # `pairs` and `microphone_toggle` are declared above, with the follower:
+    # the toggle is read by the interviewer's supervisor when its capture
+    # thread dies, and by the follower.
+
+    def _interviewer_capture_died() -> None:
+        if microphone_toggle is not None:
+            microphone_toggle.capture_died()
 
     def _build_pair(speaker: str, device: "DeviceInfo") -> StreamPair:
         """One speaker's capture, worker and supervisor.
@@ -1668,7 +1882,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         `worker.start()` is what opens the STT session. That separation is what
         makes building a pair on demand safe."""
         capture = CaptureStream(
-            pyaudio, pa, device,
+            pyaudio, pa_ref.pa, device,
             target_sample_rate=cfg.sample_rate, frame_ms=cfg.frame_ms,
             queue_max_seconds=cfg.queue_max_seconds, label=speaker,
         )
@@ -1678,7 +1892,7 @@ async def _async_main(args: argparse.Namespace) -> int:
                 session_dir, speaker=speaker, sample_rate=cfg.sample_rate, store=store,
             )
         worker = StreamWorker(
-            engine=engines[speaker], frame_queue=capture.queue, store=store,
+            engine=_engine_for(engines, speaker, cfg.engine_name), frame_queue=capture.queue, store=store,
             speaker=speaker, sample_rate=cfg.sample_rate, audio_writer=audio_writer,
             loop=loop, broadcast=(hub.broadcast if hub is not None else None),
             # Phase 4 (04-01-PLAN.md §C2/D-03, 04-02-PLAN.md §D9): the two
@@ -1701,7 +1915,7 @@ async def _async_main(args: argparse.Namespace) -> int:
                 lambda record: feed_watch.note_segment(
                     record.speaker, at_s=_feed_watch_elapsed()
                 ),
-                _gated_by_coach_mode(coverage_detector.submit, lambda: suggestion_pipeline.mode)
+                _gated_by_coach_mode(coverage_detector.submit, lambda: suggestion_pipeline.mode, suggestion_pipeline.sharing)
                 if coverage_detector is not None and suggestion_pipeline is not None
                 and speaker == SPEAKER_INTERVIEWER
                 else None,
@@ -1726,9 +1940,13 @@ async def _async_main(args: argparse.Namespace) -> int:
             capture=capture,
             store=store,
             # The SAME resolver session start used, so a pin survives a device
-            # change instead of reverting to the default endpoint here.
-            device_resolver=(lambda pa=pa, fn=device_resolvers[speaker]: fn(pa)),
+            # change instead of reverting to the default endpoint here. None
+            # with the follower running: it owns device changes, and the
+            # supervisor keeps watching for idle, lag, drops and death.
+            device_resolver=supervisor_device_resolver(device_resolvers[speaker], pa_ref, follower),
             config=config_mod.supervisor_config(cfg),
+            # A dead microphone must never leave the overlay reading MIC ON.
+            on_dead=_interviewer_capture_died if speaker == SPEAKER_INTERVIEWER else None,
         )
         return StreamPair(
             speaker=speaker, device=device, capture=capture, worker=worker,
@@ -1737,6 +1955,60 @@ async def _async_main(args: argparse.Namespace) -> int:
 
     for speaker, device in devices.items():
         pairs.append(_build_pair(speaker, device))
+    if follower is not None:
+        follower.attach({pair.speaker: pair.capture for pair in pairs}, keepalive)
+
+    def _add_interviewer() -> StreamPair:
+        """The lazy microphone of a run begun `--only interviewee`. Built (and
+        its STT session opened) outside the switch lock; `_prepare_mic_open`
+        then makes it current under the lock."""
+        if follower is not None:
+            # No resolving here: this runs on the control thread WITHOUT the
+            # switch lock, and a reload may terminate `pa_ref.pa` at that very
+            # moment. The first "mic on" opens under the lock and re-resolves
+            # (`resolve_every_on`), and `CaptureStream.start(device)` takes
+            # everything from that device, so this one is never opened.
+            return _build_pair(SPEAKER_INTERVIEWER, _UNOPENED_MIC)
+        return _build_pair(
+            SPEAKER_INTERVIEWER, device_resolvers[SPEAKER_INTERVIEWER](pa_ref.pa)
+        )
+
+    def _prepare_mic_open(pair: StreamPair) -> None:
+        """Under the switch lock, before every microphone open: the capture
+        takes the LIVE PortAudio (a reload may have replaced the one it was
+        built on) and the follower learns it, so it is followed and judged."""
+        pair.capture.adopt_pa(pa_ref.pa)
+        if follower is not None:
+            follower.add_capture(SPEAKER_INTERVIEWER, pair.capture)
+
+    # Seeded from what was actually opened: a `--only interviewee` run has no
+    # interviewer pair, so the microphone starts closed. Built BEFORE any
+    # capture starts, so a capture thread that dies in its first frame already
+    # has someone to tell (`_interviewer_capture_died`).
+    microphone_toggle = MicrophoneToggle(
+        pairs=pairs,
+        state=MicrophoneState(on=any(pair.speaker == SPEAKER_INTERVIEWER for pair in pairs)),
+        store=store,
+        emit=lambda line: print(line, flush=True),
+        # Builds, opens nothing: the toggle starts the worker, capture and
+        # supervisor. The SAME resolver session start used, so a pin holds.
+        add_interviewer=_add_interviewer,
+        # What "mic on" opens after a capture failure (audit I2 of 7b57712):
+        # the SAME resolver again -- the pinned device, or the default input
+        # as it is NOW, never the device that just failed. With the follower,
+        # on EVERY unpinned "mic on": the device the call is using now.
+        resolve_device=lambda: device_resolvers[SPEAKER_INTERVIEWER](pa_ref.pa),
+        speaker=SPEAKER_INTERVIEWER,
+        # A toggle and a follower switch never interleave; a hung reload
+        # refuses the click instead of opening on a dead PortAudio.
+        switch_lock=follower.switch_lock if follower is not None else None,
+        is_hung=lambda: follower is not None and follower.is_hung,
+        # Every "mic on" resolves while following, pinned or not: a reload
+        # renumbers PortAudio's devices, and a stored DeviceInfo opens by index.
+        # A pin resolves strictly by name, so it still never falls back.
+        resolve_every_on=follower is not None,
+        prepare_open=_prepare_mic_open,
+    )
 
     # STT sessions open (network round-trip) BEFORE any capture stream starts
     # producing frames -- same ordering rule plan 02-01 established, applied
@@ -1746,93 +2018,6 @@ async def _async_main(args: argparse.Namespace) -> int:
     for pair in pairs:
         pair.capture.start()
         pair.supervisor.start()
-
-    # Seeded from what was actually opened: a `--only interviewee` run has no
-    # interviewer pair, so the microphone starts closed.
-    microphone = MicrophoneState(
-        on=any(pair.speaker == SPEAKER_INTERVIEWER for pair in pairs)
-    )
-
-    def _set_microphone(enabled: bool) -> None:
-        """Releases or re-opens the INTERVIEWER device while the interview
-        runs. Called from the control channel's thread.
-
-        **The supervisor is stopped FIRST and started LAST, and that ordering
-        is the whole correctness argument.** `StreamSupervisor` exists to
-        notice a stream that has gone quiet -- its own docstring says a muted
-        interviewee used to produce a green banner "during the one event that
-        cannot be re-run". A microphone the operator switched off is quiet on
-        purpose, and leaving the supervisor watching it would fire exactly the
-        alarm it was built for, at exactly the moment it is wrong.
-
-        The STT worker is deliberately left running. It reads from the capture
-        queue and simply receives nothing; stopping and restarting an engine
-        session mid-interview is a network round-trip and a new session id for
-        no gain the operator can see. If the vendor drops an idle session, the
-        existing failure path reports it honestly rather than this code
-        pretending it cannot happen.
-        """
-        pair = next((p for p in pairs if p.speaker == SPEAKER_INTERVIEWER), None)
-        if pair is None:
-            if not enabled:
-                # Already off, and nothing to release. Report it so the panel
-                # agrees rather than waiting for an answer that never comes.
-                print(microphone_state_line(microphone.is_on), flush=True)
-                return
-            # A run started with `--only interviewee` has no interviewer pair.
-            # This loop used to find none and fall through in SILENCE -- the
-            # operator clicked the control twice and nothing happened, with no
-            # event, no state line and no error. Build it now.
-            try:
-                device = device_resolvers[SPEAKER_INTERVIEWER](pa)
-                pair = _build_pair(SPEAKER_INTERVIEWER, device)
-                pairs.append(pair)
-                # The STT session opens here, not at construction. A run that
-                # never enables the microphone therefore never opens one --
-                # which is why this is lazy rather than built up front and left
-                # idle for the whole recording.
-                pair.worker.start()
-            except Exception as exc:  # noqa: BLE001 -- no microphone is a condition, not a crash
-                logger.error(
-                    "could not add a microphone to this run error_type=%s", type(exc).__name__
-                )
-                store.append_event(
-                    event="microphone",
-                    detail={"enabled": True, "error_type": type(exc).__name__},
-                )
-                print(microphone_state_line(microphone.is_on), flush=True)
-                return
-        try:
-            if enabled:
-                pair.capture.start()
-                pair.supervisor.start()
-            else:
-                pair.supervisor.stop()
-                pair.capture.stop()
-        except Exception as exc:  # noqa: BLE001 -- a failed toggle must not end the interview
-            logger.error(
-                "toggling the microphone failed enabled=%s error_type=%s",
-                enabled, type(exc).__name__,
-            )
-            store.append_event(
-                event="microphone",
-                detail={"enabled": enabled, "error_type": type(exc).__name__},
-            )
-            # The state we ACTUALLY reached -- read from the tracker, which
-            # did not move, rather than computed as the opposite of the
-            # request. `not enabled` would be wrong the moment someone asks
-            # for a state they are already in and the attempt fails.
-            print(microphone_state_line(microphone.is_on), flush=True)
-            return
-
-        # Recorded in the transcript, because it changes what the transcript
-        # MEANS: a gap on the interviewer track is either a silent operator or
-        # a released device, and nothing else on disk can tell those apart
-        # afterwards.
-        microphone.record(enabled)
-        store.append_event(event="microphone", detail={"enabled": enabled})
-        logger.info("microphone %s", "on" if enabled else "off (device released)")
-        print(microphone_state_line(microphone.is_on), flush=True)
 
     # The overlay's coach and survey controls (app/coach/controls.py): hide,
     # mute or turn off the coach, and skip a question already answered. Every
@@ -1844,9 +2029,10 @@ async def _async_main(args: argparse.Namespace) -> int:
     on_coach, on_survey = make_control_handlers(
         store=store, pipeline=suggestion_pipeline, skip_ledger=skip_ledger, hold=survey_display_hold,
         broadcast=_broadcast_survey_now, emit=lambda line: print(line, flush=True),
+        hand_mark=hand_mark_window,
     )
     control = ControlChannel(
-        sys.stdin, on_microphone=_set_microphone, on_coach=on_coach, on_survey=on_survey
+        sys.stdin, on_microphone=microphone_toggle.set, on_coach=on_coach, on_survey=on_survey
     )
     control.start()
 
@@ -1988,6 +2174,15 @@ async def _async_main(args: argparse.Namespace) -> int:
         # after `7fcfe05` installed the SIGBREAK handler, which was necessary
         # and not sufficient. See `app/interrupt.py::ignore_stop_signals`.
         ignore_stop_signals()
+        # The device follower before anything it could act on is stopped: a
+        # switch or a reload must not start on a capture being torn down, or on
+        # the PortAudio terminated below.
+        if follower is not None:
+            follower.stop()
+        # True when no reload can be touching PortAudio; the switch lock is then
+        # held until PortAudio is terminated below. False while a reload runs
+        # past its bound or hangs: terminating then could crash or block the
+        # process before the session is closed, so it is skipped (exiting).
         control.stop()
         # Stopped before the streams it reads from, mirroring the same
         # ordered-shutdown discipline as everything else in this block.
@@ -2004,6 +2199,10 @@ async def _async_main(args: argparse.Namespace) -> int:
             coverage_detector.stop()
         if suggestion_pipeline is not None:
             suggestion_pipeline.stop()
+        # Only now, so a reload's wait overlaps the workers' STT flush above
+        # (the overlay kills this process 20 s after asking it to stop). The
+        # lock is then held through the captures' stop and terminate.
+        portaudio_quiet = follower.quiesce_for_shutdown() if follower is not None else True
         for pair in pairs:
             pair.capture.stop()
         for pair in pairs:
@@ -2011,8 +2210,16 @@ async def _async_main(args: argparse.Namespace) -> int:
                 pair.audio_writer.close()
         if keepalive is not None:
             keepalive.stop()
-        if pa is not None:
-            pa.terminate()
+        # The LIVE PortAudio: after a reload, `pa` is the one already terminated.
+        if not portaudio_quiet:
+            logger.warning("portaudio terminate skipped: a reload is still running")
+        elif pa_ref.pa is not None:
+            try:
+                pa_ref.pa.terminate()
+            except Exception as exc:  # noqa: BLE001 -- the store must still close below
+                logger.warning("portaudio terminate failed error_type=%s", type(exc).__name__)
+        if follower is not None and portaudio_quiet:
+            follower.switch_lock.release()
         # Ordered alongside the other stops above, not as a separate
         # mechanism (03-RESEARCH.md §1). A fatal ASGI error becomes a named,
         # visible store event -- never a silent death (OPS-05). Skipped
@@ -2213,7 +2420,7 @@ def run_hub(args: argparse.Namespace) -> int:
     `app/web/accept.py` -- a module that exists solely for that save, so gate
     19's per-file pin stays meaningful over everything else the hub does."""
     cfg = _apply_project(config_mod.load_config(), args)
-    port = cfg.author_port
+    port = cfg.hub_port
     url = f"http://127.0.0.1:{port}/"
 
     app = web_review.create_review_app(
@@ -2255,7 +2462,7 @@ def run_console(args: argparse.Namespace) -> int:
     coach, the survey panel and the grounding strip are wired, and a parallel
     path would drift from it silently."""
     cfg = config_mod.load_config()
-    port = cfg.author_port
+    port = cfg.console_port
     url = f"http://127.0.0.1:{port}/"
 
     # Written by the request handler, read after the server returns. A single
@@ -2402,8 +2609,20 @@ def run_extract(args: argparse.Namespace) -> int:
     if (args.force or args.yes) and not args.all:
         print("ERROR: --force and --yes only apply with --all (one named session always runs)", file=sys.stderr)
         return 2
+    project = getattr(args, "project", None) or ""
+
+    def next_step() -> None:
+        # A hint after a paid, written extraction: it must never turn that
+        # success into a traceback or a nonzero exit.
+        try:
+            synthesis_next.after_extract(cfg, project, _read_corpus_refs)
+        except Exception as exc:  # noqa: BLE001 -- see above; the class is logged
+            logger.warning("extract: naming the next step failed (%s)", type(exc).__name__)
+
     if args.all:
-        return extract_all_mod.run(args, cfg, _extract_session)
+        code = extract_all_mod.run(args, cfg, _extract_session, after=next_step)
+        _print_after_call(cfg, project, hidden=False)
+        return code
     if args.session is None:
         print("ERROR: name a session, or pass --all", file=sys.stderr)
         return 2
@@ -2412,7 +2631,12 @@ def run_extract(args: argparse.Namespace) -> int:
     if not session_dir.is_dir():
         print(f"ERROR: no session directory found at {session_dir}", file=sys.stderr)
         return 1
-    return 0 if _extract_session(cfg, session_dir) == _EXTRACT_OK else 1
+    outcome = _extract_session(cfg, session_dir)
+    if outcome != _EXTRACT_FAILED:
+        print()
+        next_step()
+    _print_after_call(cfg, project, hidden=False)
+    return 0 if outcome == _EXTRACT_OK else 1
 
 
 # What one extraction came to. `run_extract` folds the last two into exit 1,
@@ -2560,13 +2784,30 @@ def _extract_session(cfg, session_dir: Path, *, client=None) -> str:
     # first-ever, fully-rejected extraction never fabricates an empty
     # facts.json (matching the pre-05-02 behaviour this project's own tests
     # already pin).
-    if extraction.accepted:
+    #
+    # One exception: a re-run that accepts nothing over a session whose facts
+    # are hidden because its transcript CHANGED since they were extracted
+    # (`app/session/fact_visibility.py`) replaces them with none: recording
+    # this run's transcript as their basis below would otherwise show them
+    # again. Facts that still fit their transcript (every live session, an
+    # import re-extracted on the same roles) are kept, as before: a run that
+    # found nothing, or had every fact rejected, must not delete paid output.
+    stale = (not extraction.accepted
+             and fact_visibility.hidden_reason(session_dir) is not None
+             and session_dir.name in coach_corpus_store.session_ids_with_facts(cfg.context_dir))
+    if extraction.accepted or stale:
         written_path = coach_corpus_store.replace_session_facts(
             cfg.context_dir, session_dir.name, extraction.accepted
         )
-        print(f"Facts written to: {written_path}")
+        print(f"Facts written to: {written_path}"
+              + ("" if extraction.accepted else " (this session's earlier facts are replaced by none)"))
     else:
         print(f"No facts written -- nothing accepted this run (context dir: {cfg.context_dir}).")
+    # The transcript this run read is what the session's facts now come from:
+    # recorded after the facts are written, so a crash between the two leaves
+    # the old basis, and the new facts hidden until a re-run, never stale
+    # facts shown.
+    evidence_mod.record_facts_basis(session_dir, read_result.records_of_kind("segment"))
 
     # §K8: 05-01-PLAN.md §K10's per-interview cost is projected arithmetic,
     # never a measurement -- this is how it gets checked against reality, on
@@ -3047,6 +3288,8 @@ def run_summary(args: argparse.Namespace) -> int:
             "  Claims bearing on hypotheses this project no longer has "
             f"(renamed or deleted since extraction): {', '.join(t.hypothesis_id for t in orphaned)}"
         )
+    synthesis_next.print_currency(cfg.context_dir, project=getattr(args, "project", None) or "", refs=refs,
+                                  hypotheses=hypotheses)
     return 0
 
 
@@ -3113,6 +3356,7 @@ def run_standing(args: argparse.Namespace) -> int:
         # same on a terminal, and only one of them is a step not taken.
         print(f"  No hypotheses in {cfg.context_dir} -- there is nothing to stand.")
         print("  Write some first: python -m app author")
+        _print_after_call(cfg, getattr(args, "project", None) or "", hidden=True)
         return 0
 
     print(
@@ -3213,7 +3457,33 @@ def run_standing(args: argparse.Namespace) -> int:
             f"  No interview has borne on: {', '.join(untouched)}. "
             "A zero row is an unasked question, not a refuted belief."
         )
+    synthesis_next.print_currency(cfg.context_dir, project=getattr(args, "project", None) or "", refs=refs,
+                                  hypotheses=hypotheses)
+    _print_after_call(cfg, getattr(args, "project", None) or "", hidden=True)
     return 0
+
+
+def _print_after_call(cfg, project: str, *, hidden: bool) -> None:
+    """The kept-audio reminder and, with `hidden`, which sessions' facts are
+    hidden (`app/session_reminders.py`). A corpus that will not parse has
+    already been reported by the caller, so it only costs the second line."""
+    # A reminder never costs the command its result: this runs after a paid
+    # extract has written its facts.
+    hidden_line = None
+    if hidden and (cfg.context_dir / coach_corpus.FACTS_FILENAME).is_file():
+        try:
+            facts = coach_corpus.load_facts(cfg.context_dir, sessions_root=None, include_hidden=True)
+            hidden_line = session_reminders.hidden_facts_line(facts, cfg.sessions_root, project=project)
+        except coach_corpus.CorpusValidationError:
+            hidden_line = None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("reminders: the hidden-facts line failed (%s)", type(exc).__name__)
+    try:
+        kept_line = session_reminders.kept_audio_line(cfg.sessions_root, project=project)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("reminders: the kept-audio line failed (%s)", type(exc).__name__)
+        kept_line = None
+    session_reminders.print_lines(kept_line, hidden_line)
 
 
 def run_fetch_voiceprint_model(args: argparse.Namespace) -> int:
@@ -3317,8 +3587,8 @@ def run_evidence_step(args: argparse.Namespace) -> int:
         print(f"ERROR: no session directory found at {session_dir}", file=sys.stderr)
         return 1
     if args.command == "diarize-after":
-        return evidence_cli.run_diarize_after(session_dir)
-    return evidence_cli.run_confirm_speakers(session_dir, args)
+        return evidence_cli.run_diarize_after(session_dir, allow_no_voiceprint=args.no_voiceprint)
+    return evidence_cli.run_confirm_speakers(session_dir, args, context_dir=cfg.context_dir)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

@@ -77,9 +77,9 @@ import threading
 from datetime import datetime
 from typing import Any, Callable, Optional, Sequence
 
-from app.coach import critic, generate, language, repetition
+from app.coach import critic, generate, language, repetition, sharing
 from app.coach.context import ContextItem, SurveyItem
-from app.coach.coverage import EVENT_COVERAGE_ASKED, CoverageState
+from app.coach.coverage import EVENT_COVERAGE_ASKED, CoverageState, is_asked_by_hand
 from app.coach.health import CoachHealth
 from app.coach import reasoning_client
 from app.coach.mode_events import (  # noqa: F401 -- EVENT_COACH_HIDDEN is re-exported
@@ -109,6 +109,9 @@ SPEAKER_INTERVIEWEE = "interviewee"
 # "generate/critique failed" apart, per §D7's "a stage label" instruction.
 EVENT_REASONING_FAILURE = "reasoning-timeout"
 EVENT_CYCLE_SKIPPED = "coach-cycle-skipped"
+# Its `reason` when the trigger turn may have begun while the coach was OFF
+# (2026-11-30, issue #28): coaching it would send off-stretch speech.
+CYCLE_SKIPPED_SAID_WHILE_OFF = "said-while-coach-off"
 # A candidate the critic passed, withheld because the operator has already been
 # shown the same question. Named separately from the two above: it is neither a
 # failure nor load-shedding, and counting it as either would misreport a healthy
@@ -252,6 +255,13 @@ class SuggestionPipeline:
         self._mode = COACH_MODE_ON
         self._triggers_skipped = 0
         self._close_replayed_gap()
+        # What the models may see (`app/coach/sharing.py`, 2026-11-30): the
+        # off stretches, replayed from this session's own record so a resumed
+        # session keeps them, then kept current by `set_mode`. `sharing` is
+        # what the live tracker gate reads (`app/main.py::_gated_by_coach_mode`);
+        # this class's own cycles recompute it from the record each time.
+        self.sharing = sharing.SharingFilter.replayed(read_session(self._store.session_dir).records)
+        self._last_verdicts: "dict[int, bool]" = {}
 
         self._queue: "queue.Queue[SegmentRecord]" = queue.Queue(maxsize=queue_maxsize)
         self._stop_event = threading.Event()
@@ -305,7 +315,8 @@ class SuggestionPipeline:
                 event, detail = EVENT_COACH_UNMUTED, {}
             if at_start:
                 detail = {**detail, "at_start": True}
-            self._store.append_event(event=event, speaker=SPEAKER_INTERVIEWEE, detail=detail)
+            written = self._store.append_event(event=event, speaker=SPEAKER_INTERVIEWEE, detail=detail)
+            self.sharing.note_event(written)
             if mode == COACH_MODE_OFF:
                 # Off pauses the script tracker too (nothing goes to the model),
                 # so this session's record of which questions were asked is no
@@ -447,7 +458,13 @@ class SuggestionPipeline:
         already-authoritative `asked` id set from `coverage_state_provider`
         with the display metadata the generate prompt wants (§D3/§D4)."""
         result = read_session(self._store.session_dir)
-        transcript = [SegmentRecord(**record) for record in result.records_of_kind("segment")]
+        # Only speech captured while the coach was on (2026-11-30, issue #28,
+        # re-audit I-1): each off stretch is one `TranscriptGap`, rendered as a
+        # neutral note. A call never switched off reads exactly as before.
+        shared, self._last_verdicts = sharing.shared_transcript(result.records)
+        transcript = [
+            item if isinstance(item, sharing.TranscriptGap) else SegmentRecord(**item) for item in shared
+        ]
         asked_at: "dict[str, generate.AskedAt]" = {}
         for event in result.records_of_kind("event"):
             if event.get("event") != EVENT_COVERAGE_ASKED:
@@ -458,6 +475,11 @@ class SuggestionPipeline:
             audio_end_s = detail.get("matched_audio_end_s")
             if question_id is not None and seq is not None and audio_end_s is not None:
                 asked_at[question_id] = generate.AskedAt(seq=seq, audio_end_s=audio_end_s)
+            elif question_id is not None and is_asked_by_hand(event):
+                # Marked asked by hand, coach off or just back on (2026-11-30):
+                # asked, with no segment to point at. A matched event for the
+                # same question, before or after, keeps its real moment.
+                asked_at.setdefault(question_id, generate.ASKED_BY_HAND)
         return transcript, asked_at
 
     def _cycle_latency_s(self, trigger: SegmentRecord) -> float:
@@ -536,11 +558,24 @@ class SuggestionPipeline:
         self._current_language = detected_language
 
         transcript, asked_at = self._read_transcript_and_asked()
+        verdict = self._last_verdicts.get(trigger.seq)
+        if verdict is False or (verdict is None and any(isinstance(i, sharing.TranscriptGap) for i in transcript)):
+            # The turn may have begun while the coach was off: coaching it
+            # would send it (the critique quotes the trigger). No call at all.
+            self._store.append_event(
+                event=EVENT_CYCLE_SKIPPED, speaker=SPEAKER_INTERVIEWEE,
+                detail={"reason": CYCLE_SKIPPED_SAID_WHILE_OFF, "trigger_seq": trigger.seq},
+            )
+            return
         coverage_state = self._coverage_state_provider()
         # Defensive: only ids the CURRENT coverage state actually considers
         # asked are ever passed on -- a stale event for a question id no
         # longer in the survey (coverage.py's own replay already logs and
         # drops these) must never resurface here.
+        # A hand-marked ask (coach off, 2026-11-30) arrives here from its own
+        # `by_hand` event, never from "in the state but no segment": that is
+        # also a tracker match whose event is not on disk yet, and calling it
+        # a hand mark would put a false line in a prompt that never used them.
         asked = {qid: info for qid, info in asked_at.items() if coverage_state.is_asked(qid)}
 
         try:

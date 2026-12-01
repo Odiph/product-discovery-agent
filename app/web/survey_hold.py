@@ -147,6 +147,17 @@ class SurveyDisplayHold:
             self._held_since = self._clock()
             return None
 
+    def add_now(self, asked: "frozenset[str]") -> "frozenset[str]":
+        """The operator marked questions asked BY HAND (coach off, 2026-11-30):
+        shown at once, never held. The hold waits for an answer because the
+        tracker fires while the interviewer is still asking; a hand mark is
+        the operator saying they are done with the question. Anything held is
+        released with it, so the panel never steps backwards. Returns the set
+        to broadcast."""
+        with self._lock:
+            base = self._pending if self._pending is not None else self._displayed
+            return self._release_locked(frozenset(base) | frozenset(asked))
+
     def note_segment(self, *, speaker: str) -> "Optional[frozenset[str]]":
         """A transcript segment finalized. Returns the set to broadcast, or
         `None`.

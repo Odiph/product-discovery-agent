@@ -7,9 +7,37 @@ window, on a machine with no display -- the same reasoning that keeps
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from typing import Any, Optional
+import textwrap
+from dataclasses import dataclass, field, replace
+from typing import Any, Mapping, Optional
 
+from app.control import COACH_STATE_ASKED_ALREADY, COACH_STATE_ASKED_CLOSED
+from app.device_words import (
+    DEVICE_CHARS_PER_LINE,
+    DEVICE_CLASH_STAY_SHORT_TEXT,
+    DEVICE_CLASH_STAY_TEXT,
+    DEVICE_FAILED_SHORT_TEXT,
+    DEVICE_FAILED_TEXT,
+    DEVICE_HEARING_SUFFIX,
+    DEVICE_LINE_MAX_CHARS,
+    DEVICE_LISTENING_SUFFIX,
+    DEVICE_NAME_MAX_CHARS,
+    DEVICE_NO_DEVICE,
+    DEVICE_NOTE_TEXTS,
+    DEVICE_NOTICE_VISIBLE_S,
+    DEVICE_SHORT_NAME_MAX_CHARS,
+    DEVICE_SIDE_LABELS,
+    DEVICE_SPEAK_AFTER_S,
+    DEVICE_SPEAK_TEXT,
+    DEVICE_SWITCH_NO_WHY_TEXT,
+    DEVICE_SWITCH_TEXT,
+    DEVICE_UNAVAILABLE_SHORT_TEXT,
+    DEVICE_UNAVAILABLE_TEXT,
+    DEVICE_WARNING_TEXTS,
+    failed_why_words,
+    shorten,
+    why_words,
+)
 from app.web.status import (
     FAILED_SIDE_COACH,
     REASON_LAGGING,
@@ -44,6 +72,10 @@ QUESTION_RESTING_TEXT = "loading the survey..."
 # Shown when every survey question has been asked. A real state the server
 # reports, not an absence.
 QUESTION_EXHAUSTED_TEXT = "every survey question asked"
+# The same end, reached with some questions SKIPPED (2026-11-30, issue #28).
+# Not "asked": the progress line beside it says "0 of 3 asked, 3 skipped",
+# and the two must not contradict each other.
+QUESTION_DONE_TEXT = "no survey questions left"
 
 # What an UNCOACHED recording says in place of the two panels.
 #
@@ -152,6 +184,58 @@ HINT_VISIBLE_MS = 2600
 # no-coach lines above, which is the standing rule for this region.
 COACH_MUTED_TEXT = "coach muted -- still running, suggestions saved"
 COACH_OFF_TEXT = "coach off -- nothing sent to the AI"
+# Under the NEXT QUESTION while the coach is off (2026-11-30, issue #28). Off
+# pauses the script tracker too -- it is the model that hears a question being
+# asked -- so the panel no longer moves on by itself, and a question standing
+# still would otherwise look like a tracker that is just slow. The line says
+# who moves it now and with which control. No "...": nothing is on its way.
+#
+# Two controls, two meanings (2026-11-30): `asked \u203a` once you have asked it
+# (recorded as asked, marked by hand), `skip \u203a` when the answer came up
+# unasked (recorded as skipped, never asked). The line names both so the
+# operator does not step a whole call with skip and report nothing asked.
+SCRIPT_PAUSED_TEXT = "coach off: asked \u203a when you ask it, skip \u203a if answered anyway"
+# The control that marks the question on screen asked: while off, and after
+# the coach comes back on until the question on screen moves on.
+MARK_ASKED_TEXT = "asked \u203a"
+# What a REFUSED `asked ›` says (2026-11-30, the user: a click that did nothing
+# must say so). Shown dim, in the place of `asked ›` itself, so the operator
+# reads it where they clicked and no control moves under the cursor; only
+# when the interview REPORTS the refusal (`[coach-state] ... asked-already` or
+# `asked-closed`, `app/control.py`), never on the click.
+#
+# Already ticked: by the tracker or by an earlier hand mark. Nothing to do --
+# and not "not recorded", which would send the operator to skip a question
+# that IS counted asked.
+ASKED_NOTE_ALREADY_TEXT = "already ticked"
+# The window had closed (the question on screen moved on) while the click was
+# on its way. The ask is NOT recorded; skip is the one control left to step
+# past it, and a skip is honest: it says the question was reached, not asked.
+ASKED_NOTE_CLOSED_TEXT = "not recorded: use skip \u203a"
+ASKED_NOTE_TEXTS = {
+    COACH_STATE_ASKED_ALREADY: ASKED_NOTE_ALREADY_TEXT,
+    COACH_STATE_ASKED_CLOSED: ASKED_NOTE_CLOSED_TEXT,
+}
+# Seconds the note stays: long enough to read at a glance mid-sentence, short
+# enough that it is gone before the next question. Timed by the overlay's own
+# poll (`OverlayController.poll`), on the controller's clock.
+ASKED_NOTE_VISIBLE_S = 3.0
+
+# The picker's per-project "record only" (2026-11-30, issue #28): that
+# recording starts with the coach OFF from its first second. A link on each
+# row, never a checkbox: a pre-flight toggle is what the operator missed twice
+# (see `window._draw_picking`). The hint is honest about what still leaves the
+# laptop: audio still goes to the transcription service.
+RECORD_ONLY_TEXT = "record only"
+# "during the call" (2026-11-30, issue #28): what is said while the coach is
+# off stays out of every model call made during the call, after it is turned
+# back on too (`app/coach/sharing.py`). Not "never": `extract` and `coverage
+# --yes` send the transcript to the model after the call, off stretches
+# included, when the operator runs them.
+RECORD_ONLY_HINT_TEXT = (
+    "record only: coach off from the start; what is said while it is off is not sent "
+    "to the AI model during the call (speech is still transcribed)"
+)
 # A GENERAL coach (an unfiled recording, 2026-11-27): no brief or survey behind
 # it. The header says so, and switched off it says what turning on would give.
 COACH_GENERAL_TAG = "general"
@@ -174,6 +258,26 @@ def quit_is_allowed(phase: str) -> bool:
     tested without a display: `window.py` needs a real tkinter root, and every
     test in `app/tests/test_overlay_model.py` runs headless."""
     return phase not in (STATE_RECORDING, STATE_STOPPING)
+
+
+# The mic's statuses that still show while the panel reads MIC OFF.
+_SHOWN_WITH_MIC_OFF = frozenset({"dead", "unavailable"})
+
+
+def _warning_texts(label: str, full: str, small: str, status: str, failed: Any,
+                   reason: Any) -> "Optional[tuple[str, str]]":
+    """(long, short) standing warning for a report, or `None` when it is healthy."""
+    if failed:
+        name = shorten(str(failed), DEVICE_NAME_MAX_CHARS)
+        small_name = shorten(str(failed), DEVICE_SHORT_NAME_MAX_CHARS)
+        return (DEVICE_FAILED_TEXT.format(side=label, failed=name, why=failed_why_words(reason)),
+                DEVICE_FAILED_SHORT_TEXT.format(side=label, failed=small_name))
+    if status == "unavailable":
+        return DEVICE_UNAVAILABLE_TEXT, DEVICE_UNAVAILABLE_SHORT_TEXT
+    template = DEVICE_WARNING_TEXTS.get(status)
+    if template is None:
+        return None
+    return template.format(side=label, device=full), template.format(side=label, device=small)
 
 
 @dataclass(frozen=True)
@@ -253,6 +357,41 @@ class OverlayState:
     off. Set optimistically on click, then corrected by the report, exactly
     like `mic_on`."""
 
+    hand_mark_open: bool = False
+    """Whether `asked ›` stays after the coach leaves OFF (2026-11-30, issue
+    #28): the interview withholds the interviewer's first segment after the
+    switch from the tracker, so the question asked in it is never ticked. It
+    stays until the question on screen moves on; the interview reports that
+    on its `[coach-state]` line (`app/coach/hand_mark.py`); off always allows
+    a hand mark."""
+
+    asked_note: "Optional[str]" = None
+    asked_note_until_s: float = 0.0
+    asked_note_question_id: "Optional[str]" = None
+    """Why the interview refused the last `asked ›` (`ASKED_NOTE_TEXTS`), until
+    when (seconds since the recording started) it is shown, and the question
+    the refused click named. The note is about that question, so it goes as
+    soon as another one is on screen: a double click's "already ticked" must
+    never sit over the question the first click moved the panel on to."""
+
+    device_notices: "Mapping[str, str]" = field(default_factory=dict)
+    device_notice_until: "Mapping[str, float]" = field(default_factory=dict)
+    device_notice_since: "Mapping[str, float]" = field(default_factory=dict)
+    device_warnings: "Mapping[str, str]" = field(default_factory=dict)
+    device_warning_since: "Mapping[str, float]" = field(default_factory=dict)
+    device_notes: "Mapping[str, str]" = field(default_factory=dict)
+    device_short: "Mapping[str, str]" = field(default_factory=dict)
+    device_names: "Mapping[str, str]" = field(default_factory=dict)
+    device_clash_seen: "Mapping[str, str]" = field(default_factory=dict)
+    device_statuses: "Mapping[str, str]" = field(default_factory=dict)
+    mic_listening_since_s: "Optional[float]" = None
+    """What the device follower last said (`[device-state]`), PER SIDE (`mic`,
+    `call`): a switch notice for `DEVICE_NOTICE_VISIBLE_S` (listening, then
+    hearing), the standing warning (until that side's status recovers), a dim
+    note, the single-line short form of each (keyed `notice:mic`,
+    `warning:call`, `note:mic`), the device name, and since when the mic has
+    only been listening. See `device_lines` for which one a side shows."""
+
     next_question_id: "Optional[str]" = None
     """The id of the question on the panel: the one a skip names."""
 
@@ -326,20 +465,206 @@ class OverlayState:
     def with_microphone(self, enabled: bool) -> "OverlayState":
         """The live toggle. `replace`, not a fresh state -- unlike
         `recording()`, this happens mid-interview and every other field
-        (elapsed time, the coach line, the survey) must survive it."""
-        return replace(self, mic_on=enabled)
+        (elapsed time, the coach line, the survey) must survive it.
+
+        Off also stops the mic's "say something" clock: the device follower
+        neither follows nor judges a mic that is off, and its next report
+        after "mic on" starts the clock again (post-impl audit 2026-11-30).
+        Off to on stops it too: a clock a stray report started while the mic
+        was off must not fire the prompt at the next poll; the follower's
+        report, or `device_notice_expired`, starts it afresh (re-audit
+        2026-11-30). On while already on (the interview confirming a click)
+        leaves it running."""
+        if enabled:
+            if self.mic_on:
+                return self
+            return replace(self, mic_on=True, mic_listening_since_s=None)
+        return replace(self, mic_on=False, mic_listening_since_s=None)
 
     def ticked(self, elapsed_s: int) -> "OverlayState":
         if self.undo_question_id is not None and elapsed_s >= self.undo_expires_s:
             return replace(self, elapsed_s=elapsed_s, undo_question_id=None)
         return replace(self, elapsed_s=elapsed_s)
 
-    def with_coach_mode(self, mode: str) -> "OverlayState":
+    def with_coach_mode(self, mode: str, *, hand_mark: "Optional[bool]" = None) -> "OverlayState":
         """Any mode but `on` also clears the card: a muted coach must not leave
-        its last suggestion standing on the panel."""
+        its last suggestion standing on the panel.
+
+        `hand_mark` is the interview's report of the hand-mark window. `None`
+        (a click, before the report) guesses it the way the interview decides
+        it: leaving off opens it, anything else keeps it, so `asked ›`
+        does not vanish and come back while the report is on its way."""
+        if hand_mark is None:
+            hand_mark = self.hand_mark_open or (self.coach_mode == "off" and mode != "off")
         if mode == "on":
-            return replace(self, coach_mode=mode)
-        return replace(self, coach_mode=mode, coach_primary=None)
+            return replace(self, coach_mode=mode, hand_mark_open=hand_mark)
+        return replace(self, coach_mode=mode, coach_primary=None, hand_mark_open=hand_mark)
+
+    def with_device_report(self, payload: "Mapping[str, Any]", now_s: float) -> "OverlayState":
+        """One `[device-state]` report. A side's warning is REPLACED by its
+        next one and cleared by a healthy status; a switch starts that side's
+        own notice, which no other side's report can overwrite."""
+        side = str(payload.get("side"))
+        label = DEVICE_SIDE_LABELS.get(side)
+        if label is None:
+            return self
+        status = str(payload.get("status"))
+        reason = payload.get("reason")
+        switched = bool(payload.get("switched"))
+        clash_with = payload.get("clash_with") or ""
+        full = shorten(str(payload.get("device") or DEVICE_NO_DEVICE), DEVICE_NAME_MAX_CHARS)
+        small = shorten(str(payload.get("device") or DEVICE_NO_DEVICE), DEVICE_SHORT_NAME_MAX_CHARS)
+        why = why_words(reason, clash_with)
+        short = {k: v for k, v in self.device_short.items()
+                 if not (k.endswith(":" + side) and not k.startswith("notice:"))}
+
+        warnings = {k: v for k, v in self.device_warnings.items() if k != side}
+        since = {k: v for k, v in self.device_warning_since.items() if k != side}
+        texts = _warning_texts(label, full, small, status, payload.get("failed"), reason)
+        if texts is None and self._keeps_speak_prompt(side, status, switched, full):
+            warnings[side] = self.device_warnings[side]
+            short["warning:" + side] = self.device_short["warning:" + side]
+            since[side] = self.device_warning_since[side]
+        elif texts is not None:
+            warnings[side], short["warning:" + side], since[side] = texts[0], texts[1], now_s
+        notes = {k: v for k, v in self.device_notes.items() if k != side}
+        note = DEVICE_NOTE_TEXTS.get(status) if side == "mic" else None
+        if note is not None:
+            notes[side] = note.format(device=full)
+            short["note:" + side] = note.format(device=small)
+
+        notices = dict(self.device_notices)
+        until, noticed = dict(self.device_notice_until), dict(self.device_notice_since)
+        clash_seen = {k: v for k, v in self.device_clash_seen.items() if k != side}
+        if switched:
+            long_text = (DEVICE_SWITCH_TEXT.format(side=label, device=full, why=why) if why
+                         else DEVICE_SWITCH_NO_WHY_TEXT.format(side=label, device=full))
+            notices[side] = long_text + DEVICE_LISTENING_SUFFIX
+            short["notice:" + side] = (
+                DEVICE_SWITCH_NO_WHY_TEXT.format(side=label, device=small) + DEVICE_LISTENING_SUFFIX)
+            until[side], noticed[side] = now_s + DEVICE_NOTICE_VISIBLE_S, now_s
+        elif reason == "clash-kept" and clash_with:
+            clash_seen[side] = clash_with
+            if self.device_clash_seen.get(side) != clash_with:
+                notices[side] = DEVICE_CLASH_STAY_TEXT.format(side=label, device=full, why=why)
+                short["notice:" + side] = DEVICE_CLASH_STAY_SHORT_TEXT.format(side=label, device=small)
+                until[side], noticed[side] = now_s + DEVICE_NOTICE_VISIBLE_S, now_s
+        elif status == "hearing" and side in notices and notices[side].endswith(DEVICE_LISTENING_SUFFIX):
+            notices[side] = notices[side][: -len(DEVICE_LISTENING_SUFFIX)] + DEVICE_HEARING_SUFFIX
+            tail = short.get("notice:" + side, "")
+            if tail.endswith(DEVICE_LISTENING_SUFFIX):
+                short["notice:" + side] = tail[: -len(DEVICE_LISTENING_SUFFIX)] + DEVICE_HEARING_SUFFIX
+
+        listening_since = self.mic_listening_since_s
+        if side == "mic":
+            if status != "listening":
+                listening_since = None
+            elif switched or listening_since is None:
+                listening_since = now_s
+        return replace(
+            self, device_notices=notices, device_notice_until=until, device_notice_since=noticed,
+            device_warnings=warnings, device_warning_since=since, device_notes=notes,
+            device_short=short, device_names={**self.device_names, side: full},
+            device_clash_seen=clash_seen, device_statuses={**self.device_statuses, side: status},
+            mic_listening_since_s=listening_since)
+
+    def _keeps_speak_prompt(self, side: str, status: str, switched: bool, device: str) -> bool:
+        """A repeated `listening` report must not drop the "say something" prompt."""
+        return (side == "mic" and status == "listening" and not switched
+                and self.device_warnings.get(side) == DEVICE_SPEAK_TEXT.format(device=device))
+
+    def device_notice_expired(self, now_s: float) -> "OverlayState":
+        """On the poll's clock: fades each side's switch notice (its standing
+        warning, if any, shows again), and asks the operator to speak once the
+        mic has only listened for `DEVICE_SPEAK_AFTER_S`."""
+        state = self
+        gone = [s for s, t in state.device_notice_until.items() if now_s >= t]
+        if gone:
+            state = replace(
+                state,
+                device_notices={k: v for k, v in state.device_notices.items() if k not in gone},
+                device_notice_until={k: v for k, v in state.device_notice_until.items() if k not in gone},
+                device_notice_since={k: v for k, v in state.device_notice_since.items() if k not in gone},
+                device_short={k: v for k, v in state.device_short.items()
+                              if not (k.startswith("notice:") and k[7:] in gone)})
+        since = state.mic_listening_since_s
+        if state.mic_on and since is None and state.device_statuses.get("mic") == "listening":
+            # Back on after `with_microphone(False)` stopped the clock, with no
+            # new report: the follower de-duplicates an unchanged `listening`
+            # when it never saw the mic off (an off and on inside one of its
+            # ticks, or a refused off). Start the clock here (re-audit 2026-11-30).
+            state = replace(state, mic_listening_since_s=now_s)
+            since = now_s
+        if (state.mic_on and since is not None and now_s - since >= DEVICE_SPEAK_AFTER_S
+                and "mic" not in state.device_warnings):
+            name = state.device_names.get("mic", DEVICE_NO_DEVICE)
+            small = shorten(name, DEVICE_SHORT_NAME_MAX_CHARS)
+            state = replace(
+                state,
+                device_warnings={**state.device_warnings, "mic": DEVICE_SPEAK_TEXT.format(device=name)},
+                device_warning_since={**state.device_warning_since, "mic": now_s},
+                device_short={**state.device_short, "warning:mic": DEVICE_SPEAK_TEXT.format(device=small)})
+        return state
+
+    def _segment(self, side: str) -> "Optional[tuple[str, str, bool]]":
+        """(long, short, is_warning) for one side. R18: its live switch notice
+        if newer than its own standing warning, else the warning, else a note.
+
+        A mic the operator has off shows nothing (the follower neither follows
+        nor judges it), unless it is off because it DIED: then "stopped
+        recording", or why it could not be restarted, is exactly what to show.
+        The watch being unavailable is about the whole run and always shows."""
+        if side == "mic" and not self.mic_on and self.device_statuses.get(side) not in _SHOWN_WITH_MIC_OFF:
+            return None
+        notice, warning = self.device_notices.get(side), self.device_warnings.get(side)
+        if notice is not None and (
+                warning is None or self.device_notice_since[side] >= self.device_warning_since[side]):
+            return notice, self.device_short.get("notice:" + side, notice), False
+        if warning is not None:
+            return warning, self.device_short.get("warning:" + side, warning), True
+        note = self.device_notes.get(side)
+        if note is not None:
+            return note, self.device_short.get("note:" + side, note), False
+        return None
+
+    @property
+    def device_lines(self) -> "tuple[tuple[str, bool], ...]":
+        """What the notice area shows, as (text, is_warning) per line (never
+        more than two): nothing, one side's long form wrapped over its two
+        lines, or both sides' one line each (short form). Every text is cut so it can never clip or widen the
+        fixed area. Two sides saying the same thing (the watch being
+        unavailable) say it once."""
+        segments = [seg for seg in (self._segment("mic"), self._segment("call")) if seg is not None]
+        if len(segments) == 2 and segments[0][0] == segments[1][0]:
+            segments = segments[:1]
+        if len(segments) == 1:
+            long_text, short_text, warning = segments[0]
+            # A long form that would clip falls back to the short one rather than lose its tail.
+            wrapped = textwrap.wrap(long_text, DEVICE_CHARS_PER_LINE)
+            if len(wrapped) > 2:
+                wrapped = textwrap.wrap(shorten(short_text, DEVICE_LINE_MAX_CHARS), DEVICE_CHARS_PER_LINE)
+            return tuple((line, warning) for line in wrapped[:2])
+        return tuple((shorten(seg[1], DEVICE_CHARS_PER_LINE), seg[2]) for seg in segments)
+
+    def with_asked_note(
+        self, refused: str, *, now_s: float, question_id: "Optional[str]" = None,
+    ) -> "OverlayState":
+        """The interview refused an `asked ›` and said why. An unknown reason
+        changes nothing: a note must never be a guess. `question_id` is the
+        question the refused click named (`None`: the one on screen); a
+        refusal about a question no longer on screen draws nothing."""
+        text = ASKED_NOTE_TEXTS.get(refused)
+        if question_id is None:
+            question_id = self.next_question_id
+        if text is None or question_id != self.next_question_id:
+            return self
+        return replace(self, asked_note=text, asked_note_until_s=now_s + ASKED_NOTE_VISIBLE_S,
+                       asked_note_question_id=question_id)
+
+    def asked_note_expired(self, now_s: float) -> "OverlayState":
+        if self.asked_note is None or now_s < self.asked_note_until_s:
+            return self
+        return replace(self, asked_note=None)
 
     def coach_hidden(self) -> "OverlayState":
         return replace(self, coach_primary=None)
@@ -392,6 +717,9 @@ class OverlayState:
                 self,
                 next_question=text,
                 next_question_id=message.get("next_question_id"),
+                # A refusal note is about the question it named: gone with it.
+                asked_note=(self.asked_note
+                            if message.get("next_question_id") == self.asked_note_question_id else None),
                 skipped_count=int(message.get("skipped_count") or 0),
                 asked_count=int(message.get("asked_count") or 0),
                 total_count=int(message.get("total_count") or 0),
@@ -513,7 +841,9 @@ class OverlayState:
 
     @property
     def question_line(self) -> str:
-        if not self.survey_can_advance:
+        if not self.survey_can_advance and self.coach_mode != "off":
+            # With the coach off nothing advances the survey but the operator,
+            # microphone or not, so the question itself is what they need.
             # Said BEFORE any of the resting states below, which all describe a
             # survey that is waiting for something. This one is not waiting.
             return QUESTION_NO_MIC_TEXT
@@ -521,9 +851,18 @@ class OverlayState:
             return self.next_question
         if self.total_count and self.asked_count >= self.total_count:
             return QUESTION_EXHAUSTED_TEXT
+        if self.script_is_done:
+            # Skips count towards the end too: without this, skipping the last
+            # questions fell through to "loading the survey...".
+            return QUESTION_DONE_TEXT
         if self.total_count == 0 and self.connected:
             return QUESTION_EXHAUSTED_TEXT if self.asked_count else QUESTION_RESTING_TEXT
         return QUESTION_RESTING_TEXT
+
+    @property
+    def script_is_done(self) -> bool:
+        """Every survey question is asked or skipped: nothing is left to show."""
+        return bool(self.total_count) and self.asked_count + self.skipped_count >= self.total_count
 
     @property
     def mic_line(self) -> str:
@@ -565,6 +904,17 @@ class OverlayState:
         return self.shows_coaching and not self.coach_general
 
     @property
+    def script_paused_line(self) -> "Optional[str]":
+        """Said under the next question while the coach is OFF, and only while
+        there is a question to move past. Muted still runs the tracker, so its
+        script still moves and needs no such line."""
+        if self.coach_mode != "off" or not self.shows_question_panel:
+            return None
+        if self.next_question is None or self.script_is_done:
+            return None
+        return SCRIPT_PAUSED_TEXT
+
+    @property
     def shows_coach_controls(self) -> bool:
         """The hide / mute / off row and the skip control: exactly where the
         coaching regions are drawn, and nowhere else."""
@@ -573,6 +923,18 @@ class OverlayState:
     @property
     def can_skip(self) -> bool:
         return self.next_question_id is not None
+
+    @property
+    def can_mark_asked(self) -> bool:
+        """`asked ›`: while the coach is OFF, and after it leaves off until
+        the interview reports the question on screen has moved on
+        (`hand_mark_open`). Otherwise the tracker hears the question being
+        asked; a hand mark there would be a second, competing record of the
+        same fact. With no microphone open and the coach not off, the panel
+        shows `QUESTION_NO_MIC_TEXT` instead of the question, so nothing is
+        offered: a hand mark must name a question the operator can see."""
+        allowed = self.coach_mode == "off" or (self.hand_mark_open and self.survey_can_advance)
+        return allowed and self.shows_question_panel and self.can_skip
 
     @property
     def shows_undo(self) -> bool:

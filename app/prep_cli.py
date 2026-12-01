@@ -17,7 +17,7 @@ from typing import Callable
 from pathlib import Path
 
 from app import config as config_mod
-from app import prep_draft_cli, prep_gather, project_meta
+from app import prep_draft_cli, prep_gather, project_meta, session_reminders
 from app.coach import missed as missed_mod
 from app.coach import prep as prep_mod
 from app.coach import prep_draft as draft_mod
@@ -86,6 +86,10 @@ def run(args: argparse.Namespace, apply_project, read_corpus_refs) -> int:
         # must not be in the "run extract" line above.
         print(f"\n{len(unconfirmed)} interview(s) on one recording (in-person, or imported as audio) wait for confirmed speakers before they can be "
               f"extracted: python -m app diarize-after <session>, then confirm-speakers  ({', '.join(unconfirmed)})")
+    kept = session_reminders.kept_audio_line(cfg.sessions_root, project=label)
+    if kept:
+        print()
+        print(kept)
     if resolution is not None and resolution.notes:
         print()
         for line in resolution.notes:

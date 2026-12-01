@@ -2,7 +2,8 @@
 with each node's claims, `tree` without them. Reads only the projection
 (`app/coach/synthesis_view.py`), so every status and count is the code's.
 
-Outcome first, then the tree indented (opportunities, their children, their
+The interviews it was built from first (`built_from`, when the projection
+carries it), then the outcome, then the tree indented (opportunities, their children, their
 solutions, each solution's assumptions), then the hypotheses the tree does
 not place, each with its standing in interviews, the opinions footnote, the
 warnings, the changes since the previous tree and what the checks dropped.
@@ -117,7 +118,14 @@ def _footer(shown: Mapping, *, claims: bool) -> None:
         print()
 
 
+def built_from_line(sessions: "Sequence[str]") -> str:
+    count = len(sessions)
+    return f"Built from {count} interview{'' if count == 1 else 's'}: {', '.join(sessions)}."
+
+
 def print_tree(shown: Mapping, *, set_outcome: str, claims: bool = True) -> None:
+    if shown.get("built_from"):
+        print(built_from_line(shown["built_from"]))
     _outcome(shown, set_outcome)
     nodes = [node for node in _all(shown["tree"])]
     solutions = sum(len(node["solutions"]) for node in nodes)

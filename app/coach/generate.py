@@ -133,10 +133,16 @@ class GenerateFailure(Exception):
 class AskedAt:
     """The sequence number and time of the interviewer segment that asked a
     survey item (§D3/§D4) -- sourced from the `coverage-asked` event's own
-    `matched_seq`/`matched_audio_end_s` detail, never re-derived."""
+    `matched_seq`/`matched_audio_end_s` detail, never re-derived.
 
-    seq: int
-    audio_end_s: float
+    Both `None` only in `ASKED_BY_HAND`: a question the operator marked asked
+    with the coach off or just back on (2026-11-30), with no segment behind it."""
+
+    seq: "Optional[int]"
+    audio_end_s: "Optional[float]"
+
+
+ASKED_BY_HAND = AskedAt(seq=None, audio_end_s=None)
 
 
 @dataclass(frozen=True)

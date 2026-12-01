@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from app import config as config_mod
+from app import synthesis_next
 from app.coach import ost as ost_mod
 from app.coach import synthesis_view
 from app.coach.corpus import CorpusValidationError
@@ -150,4 +151,6 @@ def run(args: argparse.Namespace, apply_project, read_corpus_refs) -> int:
     )
     cached = synthesis_view.cached(Path(cfg.context_dir), project=project, refs=refs, hypotheses=hypotheses)
     render(tree, project=project, synthesized=cached if cached["status"] == "fresh" else None)
+    if cached["status"] != "fresh":
+        synthesis_next.print_currency(Path(cfg.context_dir), project=project, refs=refs, hypotheses=hypotheses)
     return 0

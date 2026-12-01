@@ -20,7 +20,15 @@ the next question in your guide and, when the interviewee says something worth
 digging into, the follow-up to ask. A second pass drops any suggestion that
 leads, pitches, or fishes for compliments (the Mom Test rules). You can skip a
 guide question that already got answered, and hide, mute or turn off the coach
-at any point; all of it can be undone and shows up in the reports afterwards.
+at any point; all of it shows up in the reports afterwards. What is said while the
+coach is off never goes to the AI model during the call, not even after you turn
+it back on (commands you run afterwards, such as `extract`, read the whole
+transcript), and you step through the guide by hand: mark a
+question asked, or skip it if it got answered anyway. After you turn it back
+on, you can still mark the question on screen asked, until that question moves
+on (the coach ticks a question, or you skip or mark one). **record only** in the
+project list starts a call that way from its first second. Speech still goes to
+the transcription service with the coach off.
 
 **After the call.** Each interview becomes short claims, each tied to the
 moment it was said. Across interviews they build one opportunity solution tree
@@ -74,11 +82,25 @@ what to ask next time.
 4. Double-click `start-overlay.bat` (or the desktop icon `setup` adds), pick a
    project, and record. The overlay stays in the Windows tray between calls.
 5. Afterwards: `extract --all --yes` pulls the claims,
-   `synthesize --yes` rebuilds the tree (run it without `--yes` first to see the cost),
-   and `hub` opens the review page.
+   `synthesize --yes` rebuilds the tree (run it without `--yes` first to see the cost;
+   `extract` ends by naming this step, and `standing` and the hub say when the tree
+   leaves out newer interviews), and `hub` opens the review page.
 
 Already have recordings or transcripts? `import <file-or-folder>`; for a
-transcript, add `--me <your speaker name>`.
+transcript, add `--me <your speaker name>`. A recording needs the voiceprint
+model first (`fetch-voiceprint-model`, once): without it `import` refuses
+before uploading anything, unless you pass `--no-voiceprint`. Then
+`confirm-speakers <session>` shows who said what. If a stretch is the wrong
+way round, fix it with `--swap-range mm:ss-mm:ss`, `--set-turn
+<seq>=interviewer|interviewee` or `--interviewer-label <label>`, and confirm with
+`--confirm`. Confirming deletes the audio, unless you add `--keep-audio`. While
+the audio is kept, `--undo` takes the confirmation back, and
+`--delete-audio` deletes it once the roles are right (`extract`, `standing` and
+`prep` remind you of every session still holding its recording). Facts
+extracted from a session whose confirmation was undone, or re-confirmed with
+other roles, are hidden everywhere until `extract <session>` replaces them;
+`standing`, the hub and MCP `list_projects` say which, and the command. The
+[guide](docs/GUIDE.md#importing-past-interviews) has the details.
 
 ## What it costs
 

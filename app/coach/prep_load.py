@@ -35,6 +35,24 @@ def coverage_tracked(meta: dict) -> bool:
     )
 
 
+def partly_tracked(meta: dict) -> bool:
+    """A live-tracked session that had the coach OFF for a stretch (2026-11-30,
+    issue #28). Its live record is incomplete, not empty: asks heard while the
+    coach was on, asks the operator marked by hand (coach off or just back on), and skips
+    are all KNOWN, and one-way (a recorded ask was asked). Readers take those
+    and add the transcript reading for the rest; silence stays "check by
+    hand", never "never asked"."""
+    return bool(meta.get("coach_was_off")) and coverage_tracked({**meta, "coach_was_off": False})
+
+
+def known_asked_ids(meta: dict, records) -> "tuple[str, ...]":
+    """The asks a session's live record holds when it is only partly tracked;
+    `()` for any other untracked session (an import, a general coach)."""
+    if not partly_tracked(meta):
+        return ()
+    return coverage_report.asked_question_ids(r for r in records if isinstance(r, dict))
+
+
 def interviews_and_coverage(
     sessions_root, *, survey: "Sequence[SurveyItem]" = (),
     reading: "Optional[Mapping[str, Sequence[str]]]" = None,
@@ -73,12 +91,17 @@ def interviews_and_coverage(
         if coverage_tracked(meta):
             events = [r for r in live if isinstance(r, dict) and r.get("kind") == "event"]
             question_ids = coverage_report.asked_question_ids(events)
-        elif reading is not None and session_id in reading:
-            question_ids = list(reading[session_id])
-            reconstructed.append(session_id)
         else:
-            question_ids = reconstructed_question_ids(asked, session_guide(snapshot, survey))
-            (reconstructed if question_ids else untracked).append(session_id)
+            # A partly tracked session (coach off for a stretch) keeps what its
+            # live record knows; the reading only adds to it.
+            known = list(known_asked_ids(meta, live))
+            if reading is not None and session_id in reading:
+                found = list(reading[session_id])
+                reconstructed.append(session_id)
+            else:
+                found = reconstructed_question_ids(asked, session_guide(snapshot, survey))
+                (reconstructed if (found or known) else untracked).append(session_id)
+            question_ids = known + [q for q in found if q not in known]
         for question_id in question_ids:
             asked_in.setdefault(question_id, []).append(session_id)
     return guides, asked_in, unconfirmed, untracked, reconstructed
@@ -88,10 +111,11 @@ def skipped_in(sessions_root) -> "dict[str, list[str]]":
     """question id -> the interviews where the operator skipped it as already
     answered and never asked it (2026-11-25). Kept APART from `asked_in`: a
     skip is an answer that came up unasked, never an ask. Live records only,
-    since only the live overlay can skip."""
+    since only the live overlay can skip. A partly tracked session (coach off
+    for a stretch) counts too: its skips are the operator's own record."""
     skipped: "dict[str, list[str]]" = {}
     for session_id, meta, _asked, live in _interviews(sessions_root):
-        if not coverage_tracked(meta):
+        if not (coverage_tracked(meta) or partly_tracked(meta)):
             continue
         records = [r for r in live if isinstance(r, dict)]
         asked_ids = set(coverage_report.asked_question_ids(records))
@@ -103,7 +127,10 @@ def skipped_in(sessions_root) -> "dict[str, list[str]]":
 
 def _interviews(sessions_root):
     """(id, meta, the interviewer's turn texts, the live records) of every
-    session where the interviewer said something; a malformed session is
+    session where the interviewer said something, or (issue #28) where the
+    operator marked a question asked or skipped with the coach off: the script
+    is steppable with the microphone off, so such a call can have no
+    interviewer turn and still be an interview. A malformed session is
     skipped, never fatal."""
     sessions_root = Path(sessions_root)
     if not sessions_root.is_dir():
@@ -124,14 +151,26 @@ def _interviews(sessions_root):
         except (MalformedRecordError, ValueError, OSError):
             continue
         asked = [t.text for t in walked_past.turns(records) if t.speaker == walked_past.INTERVIEWER]
-        if asked:
+        if asked or _operator_stepped(meta, live):
             yield session_id, meta, asked, live
+
+
+def _operator_stepped(meta: dict, live) -> bool:
+    """A partly tracked session whose live record holds the operator's own
+    hand-marked asks or skips."""
+    if not partly_tracked(meta):
+        return False
+    records = [r for r in live if isinstance(r, dict)]
+    return bool(coverage_report.asked_question_ids(records) or skipped_question_ids(records))
 
 
 def untracked_turns(sessions_root) -> "dict[str, tuple[str, ...]]":
     """The interviewer's turns of every interview with no live coverage
     record: what `python -m app coverage` sends, and what its cache is keyed on."""
-    return {sid: tuple(asked) for sid, meta, asked, _ in _interviews(sessions_root) if not coverage_tracked(meta)}
+    # `if asked`: a session with no interviewer turn (microphone off, issue
+    # #28) has nothing of the interviewer's to read.
+    return {sid: tuple(asked) for sid, meta, asked, _ in _interviews(sessions_root)
+            if asked and not coverage_tracked(meta)}
 
 
 @dataclass(frozen=True)
