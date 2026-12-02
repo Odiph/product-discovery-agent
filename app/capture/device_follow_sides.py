@@ -72,6 +72,8 @@ class SideState:
     fault_since: Optional[float] = None    # when it was first judged
     off_device: Optional[DeviceInfo] = None  # mic: the device it had when the operator turned it off
     reopened: bool = False                 # a fresh open since the warning in force was raised
+    opens: Optional[int] = None            # the capture's open_count the follower last accounted for
+    opened_device: Optional[DeviceInfo] = None  # the device of that open
 
     def restart(self, now_s: float, *, keep_stall: bool = False) -> None:
         """A new stream (switch, re-open, "mic on"): it must prove itself again."""

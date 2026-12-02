@@ -109,6 +109,10 @@ class CaptureStream:
         # exception's TYPE only, like every other failure this program records.
         self._failure: Optional[str] = None
         self._stream_lock = threading.Lock()
+        # Successful opens (start, reopen, resume). The device follower reads
+        # it to see a NEW stream it did not open itself: the operator's off and
+        # on inside one of its ticks never shows in `mic_is_on()` (2026-12-01).
+        self._open_count = 0
         self._seq = 0
         self._native_frames_per_period = max(
             1, int(device.native_sample_rate * frame_ms / 1000)
@@ -121,6 +125,11 @@ class CaptureStream:
     @property
     def is_dead(self) -> bool:
         return self._dead_event.is_set()
+
+    @property
+    def open_count(self) -> int:
+        """How many times a native stream has been opened. Only ever grows."""
+        return self._open_count
 
     @property
     def is_suspended(self) -> bool:
@@ -174,6 +183,7 @@ class CaptureStream:
             # that is never toggled still uses one resampler for its life.
             self._resampler = LivePCMResampler(target_rate=self._target_sample_rate)
             self._recent_level = RecentLevel()
+            self._open_count += 1
         # A stream that died is started again only on an explicit request
         # (the operator's "mic on"), and that is a fresh attempt.
         self._dead_event.clear()
@@ -234,6 +244,7 @@ class CaptureStream:
             self._resampler = LivePCMResampler(target_rate=self._target_sample_rate)
             self._recent_level = RecentLevel()
             self.health.consecutive_synthesized_frames = 0
+            self._open_count += 1
         if old_stream is not None:
             try:
                 old_stream.stop_stream()
@@ -289,6 +300,7 @@ class CaptureStream:
             self._recent_level = RecentLevel()
             self.health.consecutive_synthesized_frames = 0
             self._suspended = False
+            self._open_count += 1
         if replaced is not None:
             try:
                 replaced.stop_stream()

@@ -367,7 +367,10 @@ class DeviceFollower:
                 # last one (post-impl audit 2026-11-30).
                 state.reported = None
             if not state.mic_off:
-                state.off_device = capture.device
+                # The device of the last open it accounted for: the toggle
+                # opens the new stream BEFORE it sets `wanted` again, so a
+                # tick between the two finds the NEW device on the capture.
+                state.off_device = state.opened_device or capture.device
             state.mic_off = True
             return
         if state.mic_off:  # "mic on": the toggle opened a fresh stream on the rules' target
@@ -379,6 +382,10 @@ class DeviceFollower:
             return
         if not capture.is_running:
             return
+        if state.opens != capture.open_count:
+            if self._is_unseen_open(speaker, state, capture):
+                self._unseen_open(state, now_s)
+            self._note_opens(speaker)
         if state.off_device is not None:
             self._report_mic_on_switch(speaker, state, capture, snap, now_s)
         if state.dead_reported:  # brought back by someone else (the operator's "mic on")
@@ -391,6 +398,52 @@ class DeviceFollower:
         if self._hung:
             return
         self._judge(speaker, state, capture, snap, now_s)
+
+    @staticmethod
+    def _is_unseen_open(speaker: str, state: SideState, capture) -> bool:
+        """The mic holds a stream the follower did not open and has not
+        accounted for. Only the mic has an operator who opens it; a seen
+        "mic off" (`off_device` set) is already handled as one."""
+        return (speaker == SPEAKER_INTERVIEWER and state.opens is not None
+                and state.opens != capture.open_count and state.off_device is None)
+
+    def _unseen_open(self, state: SideState, now_s: float) -> None:
+        """A new stream the follower neither opened nor saw coming: the
+        operator's off and on inside one tick (it samples `mic_is_on()` once
+        a tick). Handled like a seen "mic on": the stream must prove itself
+        again, and a different device is a switch (R20)."""
+        state.off_device = state.opened_device
+        state.tracker = self._new_tracker()
+        state.restart(now_s)
+
+    def _caught_unseen_open(self, now_s: float) -> bool:
+        """Under `switch_lock`, before the follower opens a stream itself: an
+        operator's open since this side was ticked is told NOW, or the
+        follower's own open (and `_note_opens` after it) would swallow it.
+        True when one was caught: the follower's open waits a tick, decided
+        afresh against the stream the operator just opened (audit 2026-12-01)."""
+        capture = self._captures.get(SPEAKER_INTERVIEWER)
+        if capture is None or self._snap is None or not self._mic_is_on():
+            return False
+        if capture.is_dead or not capture.is_running:
+            return False
+        state = self._sides[SPEAKER_INTERVIEWER]
+        if not self._is_unseen_open(SPEAKER_INTERVIEWER, state, capture):
+            return False
+        self._unseen_open(state, now_s)
+        self._note_opens(SPEAKER_INTERVIEWER)
+        self._report_mic_on_switch(SPEAKER_INTERVIEWER, state, capture, self._snap, now_s)
+        return True
+
+    def _note_opens(self, *speakers: str) -> None:
+        """The follower opened these sides itself (or has accounted for an
+        open): their next open_count change is someone else's. Called under
+        `switch_lock` right after the open, so a toggle cannot slip between."""
+        for speaker in speakers or tuple(self._captures):
+            capture = self._captures.get(speaker)
+            if capture is not None:
+                state = self._sides[speaker]
+                state.opens, state.opened_device = capture.open_count, capture.device
 
     def _report_mic_on_switch(self, speaker: str, state: SideState, capture,
                               snap: SystemSnapshot, now_s: float) -> None:
@@ -460,11 +513,14 @@ class DeviceFollower:
         with self.switch_lock:
             if not self._may_switch(speaker, capture):
                 return False
+            if speaker == SPEAKER_INTERVIEWER and self._caught_unseen_open(now_s):
+                return False
             old = capture.device
             try:
                 capture.reopen(matches[0])
             except Exception as exc:  # noqa: BLE001 -- stay on the old device, say so
                 return self._fail(speaker, state, capture, endpoint.name, type(exc).__name__, block)
+            self._note_opens(speaker)
             if speaker == SPEAKER_INTERVIEWEE:
                 move_keepalive(self._keepalive, pyaudio_module=self._mod, pa=self._pa_ref.pa,
                                render_name=endpoint.name, out=self._out)
@@ -478,6 +534,8 @@ class DeviceFollower:
         failure is recorded and shown, never silent."""
         with self.switch_lock:
             if not self._may_switch(speaker, capture):
+                return False
+            if self._caught_unseen_open(now_s):  # a reload re-opens the mic too
                 return False
             job = _ReloadJob(speaker, endpoint, target, reason, block, capture.device)
             try:
@@ -501,6 +559,7 @@ class DeviceFollower:
     def _adopt(self, done: FollowReload) -> None:
         """Under switch_lock: the new PortAudio becomes THE PortAudio."""
         self._pa_ref.pa = done.result.pa
+        self._note_opens()  # the reload resumed every running side
         call = self._captures.get(SPEAKER_INTERVIEWEE)
         if call is not None:
             check_keepalive(self._keepalive, render_name=display_name(call.device), out=self._out)
@@ -537,8 +596,11 @@ class DeviceFollower:
     def _fail_all(self, job: "_ReloadJob", reason: str, status: Optional[str] = None) -> None:
         for side, cap in self._reporting_sides():
             name = job.endpoint.name if side == job.speaker else display_name(cap.device)
+            # A side already dead was not frozen by the reload: it stays "dead"
+            # (audit 2026-12-01).
             self._fail(side, self._sides[side], cap, name, reason,
-                       job.block if side == job.speaker else None, status=status)
+                       job.block if side == job.speaker else None,
+                       status=None if cap.is_dead else status)
 
     def quiesce_for_shutdown(self) -> bool:
         """After `stop()`: True when no reload can be touching PortAudio, with
@@ -612,6 +674,8 @@ class DeviceFollower:
         if block is not None:  # a failed stall re-open must not lift another target's block
             state.blocked = block
         if status is not None:
+            # A warning shown is a warning recorded (edge-triggered), like the judge's.
+            self._edge(speaker, state, capture, status)
             state.status = status
         self._out.report(speaker, state, display_name(capture.device),
                          state.status or STATUS_LISTENING, switched=False)
@@ -667,6 +731,7 @@ class DeviceFollower:
             except Exception as exc:  # noqa: BLE001 -- stays dead, said so
                 self._fail(speaker, state, capture, endpoint.name, type(exc).__name__, None)
                 return
+            self._note_opens(speaker)
             if speaker == SPEAKER_INTERVIEWEE and not same:
                 # The call moved to another output: the keep-alive goes with it.
                 move_keepalive(self._keepalive, pyaudio_module=self._mod, pa=self._pa_ref.pa,
@@ -727,12 +792,15 @@ class DeviceFollower:
         with self.switch_lock:
             if not self._may_switch(speaker, capture):
                 return False
+            if speaker == SPEAKER_INTERVIEWER and self._caught_unseen_open(now_s):
+                return True  # a fresh stream: this stall judged the old one
             device = capture.device
             try:
                 capture.reopen(device)
             except Exception as exc:  # noqa: BLE001 -- stays on the stalled stream, warned
                 self._fail(speaker, state, capture, display_name(device), type(exc).__name__, None)
                 return False
+            self._note_opens(speaker)
         self._switched(speaker, state, capture, device, REASON_STALLED, None, self._after(now_s))
         return True
 
