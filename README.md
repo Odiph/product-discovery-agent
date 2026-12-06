@@ -1,21 +1,23 @@
-# Product Discovery Agent
+<h1 align="center"><img src="docs/images/arcade/hero.svg" alt="Product Discovery Agent" width="100%"></h1>
 
-Your discovery process, run by an agent: prep before each customer interview,
+<p align="center"><b>Your discovery process, run by an agent:</b> prep before each customer interview,
 the right follow-up question during it, and synthesis into one opportunity
-solution tree after it.
+solution tree after it.</p>
 
-Free and open source (MIT). Windows. English and Hebrew.
+<p align="center">Free and open source (MIT). Windows. English and Hebrew.</p>
 
-![During the call, the coach suggests a follow-up question](docs/images/overlay.gif)
+<p align="center"><img src="docs/images/overlay.gif" alt="During the call, the coach suggests a follow-up question" width="100%"></p>
 
-## What it does
+<h2><img src="docs/images/arcade/h-what-it-does.svg" alt="What it does" width="100%"></h2>
 
-**Before the call.** `prep` lists what you still don't know: hypotheses no
+<p align="center"><img src="docs/images/arcade/levels.svg" alt="Level 1, before the call. Level 2, during it. Level 3, after it." width="100%"></p>
+
+**LEVEL 1 · Before the call.** `prep` lists what you still don't know: hypotheses no
 interview has settled, the holes in your opportunity tree, guide questions you
 never get to, and topics people keep raising that you never asked about. Each
 one comes with a question to ask.
 
-**During the call.** A small window sits on top of your video call. It shows
+**LEVEL 2 · During the call.** A small window sits on top of your video call. It shows
 the next question in your guide and, when the interviewee says something worth
 digging into, the follow-up to ask. A second pass drops any suggestion that
 leads, pitches, or fishes for compliments (the Mom Test rules). You can skip a
@@ -30,7 +32,7 @@ on (the coach ticks a question, or you skip or mark one). **record only** in the
 project list starts a call that way from its first second. Speech still goes to
 the transcription service with the coach off.
 
-**After the call.** Each interview becomes short claims, each tied to the
+**LEVEL 3 · After the call.** Each interview becomes short claims, each tied to the
 moment it was said. Across interviews they build one opportunity solution tree
 (Teresa Torres's method): your outcome at the top, the needs you heard under
 it, the solutions under those. Code counts how many interviews back each node;
@@ -43,7 +45,7 @@ The hub marks what each interview changed on the tree: ▲ stronger, ▼ weaker,
 
 ![A node's details: why it is stronger, and what to ask next](docs/images/tree-card.png)
 
-## Install
+<h2><img src="docs/images/arcade/h-install.svg" alt="Install" width="100%"></h2>
 
 Windows 10 or 11, with **Python 3.12** (newer versions are untested; get it
 from python.org).
@@ -63,7 +65,7 @@ the overlay.
 `.venv\Scripts\python.exe -m pip install -r requirements.txt` again: a new
 version can need a new package (the tray icon does).
 
-## Use it
+<h2><img src="docs/images/arcade/h-use.svg" alt="Use it" width="100%"></h2>
 
 Run each command as `.venv\Scripts\python.exe -m app <command>`.
 
@@ -105,7 +107,7 @@ other roles, are hidden everywhere until `extract <session>` replaces them;
 `standing`, the hub and MCP `list_projects` say which, and the command. The
 [guide](docs/GUIDE.md#importing-past-interviews) has the details.
 
-## What it costs
+<h2><img src="docs/images/arcade/h-cost.svg" alt="What it costs" width="100%"></h2>
 
 You pay the two services with your own keys; this tool charges nothing.
 
@@ -127,7 +129,7 @@ You pay the two services with your own keys; this tool charges nothing.
 The guide has the measured per-interview cost of each coach model
 ([Pointing the coach at a different model](docs/GUIDE.md#pointing-the-coach-at-a-different-model)).
 
-## From Claude Code
+<h2><img src="docs/images/arcade/h-claude.svg" alt="From Claude Code" width="100%"></h2>
 
 The `discovery` plugin lets Claude Code, in your product's own repository,
 answer questions from the interviews with citations, draft hypotheses and
@@ -143,7 +145,7 @@ Restart Claude Code, then run `/discovery:link-discovery <project>` in your
 product repository. After that: `/discovery:evidence <question>`,
 `/discovery:interview-gap`, `/discovery:synthesize`.
 
-## Privacy
+<h2><img src="docs/images/arcade/h-privacy.svg" alt="Privacy" width="100%"></h2>
 
 You are recording other people. Get their consent before you start. Call audio
 goes to Soniox for transcription; transcript text goes to Anthropic, or to a
@@ -151,14 +153,16 @@ model you host yourself. Everything else stays in this folder on your machine.
 The full list of what is sent where is in the
 [guide](docs/GUIDE.md#privacy-consent-and-data-flows).
 
-## Not ready to install?
+<h2><img src="docs/images/arcade/h-v0.svg" alt="Not ready to install?" width="100%"></h2>
 
 [Version 0](docs/version-0.md) is the same process as one prompt and a
 checklist.
 
-## More
+<h2><img src="docs/images/arcade/h-more.svg" alt="More" width="100%"></h2>
 
 - [The full guide](docs/GUIDE.md): every command, setup, importing recordings,
   troubleshooting.
 - Every command has `--help`.
 - [Security](SECURITY.md) · [License: MIT](LICENSE)
+
+<p align="center"><a href="https://github.com/Odiph/product-discovery-agent/stargazers"><img src="docs/images/arcade/footer.svg" alt="Game over? Star the repo to continue" width="100%"></a></p>
