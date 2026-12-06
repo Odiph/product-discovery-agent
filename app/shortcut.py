@@ -1,9 +1,13 @@
 """`python -m app shortcut [--remove] [--startup]`: icons that open the overlay.
 
-Desktop and Start-menu shortcuts (`Product Discovery Agent.lnk`) to this
-checkout's `start-overlay.bat`, with the app icon, the repo as working
-directory and a minimized window (the bat keeps the console the overlay needs
-to stop an interview). `--startup` also starts the overlay hidden in the tray
+Desktop and Start-menu shortcuts (`Product Discovery Agent.lnk`) that run this
+checkout's windowless launcher, `pythonw.exe -m app.overlay.launch`, with the
+app icon and the repo as working directory. The launcher starts the overlay in
+a console created hidden (the console the overlay needs to stop an interview),
+so the first thing the user sees is the loading banner, never a black window
+(2026-12-06). A venv with no `pythonw.exe` gets `start-overlay.bat` instead.
+A shortcut an older version made for the bat is re-pointed; any shortcut the
+user aimed elsewhere is left alone. `--startup` also starts the overlay hidden in the tray
 when you log on; it is off unless asked. `setup` creates the Desktop and
 Start-menu ones on Windows once the launcher can run.
 
@@ -22,6 +26,7 @@ from typing import Callable, Optional
 SHORTCUT_NAME = "Product Discovery Agent.lnk"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = "start-overlay.bat"
+WINDOWLESS_ARGUMENTS = "-m app.overlay.launch"
 ICON_PATH = REPO_ROOT / "app" / "overlay" / "assets" / "app.ico"
 WINDOW_MINIMIZED = 7
 HIDDEN_ARGUMENT = "--hidden"
@@ -87,25 +92,63 @@ def create_shortcut(lnk: Path, *, target: Path, arguments: str, icon: Path, work
     _powershell(script, run=run)
 
 
+def launcher_target(repo_root: Path) -> "tuple[Path, str]":
+    """What the icon runs: the windowless launcher when the venv has
+    `pythonw.exe`, otherwise the bat (which still works, with its console)."""
+    pythonw = Path(repo_root) / ".venv" / "Scripts" / "pythonw.exe"
+    if pythonw.is_file():
+        return pythonw, WINDOWLESS_ARGUMENTS
+    return Path(repo_root) / LAUNCHER, ""
+
+
+def read_shortcut_target(lnk: Path, *, run: Callable = subprocess.run) -> "Optional[Path]":
+    """The target of an existing `.lnk`, or None when it cannot be read."""
+    if not Path(lnk).is_file():
+        return None
+    script = f"Write-Output (New-Object -ComObject WScript.Shell).CreateShortcut({_ps_quote(lnk)}).TargetPath"
+    try:
+        out = _powershell(script, run=run).strip()
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    return Path(out) if out else None
+
+
+def _is_our_old_bat(target: "Optional[Path]", repo_root: Path) -> bool:
+    if target is None:
+        return False
+    try:
+        return target.resolve() == (Path(repo_root) / LAUNCHER).resolve()
+    except OSError:
+        return False
+
+
 def ensure_shortcuts(repo_root: Path, *, startup: bool, folders: "dict[str, Path]",
-                     create: "Optional[Callable[..., None]]" = None) -> "list[Path]":
-    """Creates whichever shortcuts are missing and returns them. An existing
-    one is left alone (it may be the user's own edit)."""
+                     create: "Optional[Callable[..., None]]" = None,
+                     read_target: "Optional[Callable[[Path], Optional[Path]]]" = None) -> "list[Path]":
+    """Creates whichever shortcuts are missing, re-points ones an older
+    version aimed at this repo's bat, and returns both. Any other existing
+    shortcut is left alone (it may be the user's own edit)."""
     make = create or create_shortcut
-    wanted = [("desktop", ""), ("start_menu", "")]
-    if startup:
-        wanted.append(("startup", HIDDEN_ARGUMENT))
-    created: "list[Path]" = []
-    for key, arguments in wanted:
+    read = read_target or read_shortcut_target
+    target, base_arguments = launcher_target(repo_root)
+    # The logon shortcut is always LOOKED AT, so an old one aimed at the bat is
+    # re-pointed by `setup` and a plain `shortcut` too; it is only CREATED when
+    # --startup asks for it.
+    wanted = [("desktop", "", True), ("start_menu", "", True), ("startup", HIDDEN_ARGUMENT, startup)]
+    changed: "list[Path]" = []
+    for key, extra, create_missing in wanted:
         if key not in folders:
             continue  # Windows did not report this folder
         lnk = Path(folders[key]) / SHORTCUT_NAME
-        if lnk.exists():
+        if not lnk.exists() and not create_missing:
             continue
-        make(lnk, target=Path(repo_root) / LAUNCHER, arguments=arguments,
+        if lnk.exists() and (target.name == LAUNCHER or not _is_our_old_bat(read(lnk), repo_root)):
+            continue
+        arguments = " ".join(part for part in (base_arguments, extra) if part)
+        make(lnk, target=target, arguments=arguments,
              icon=Path(repo_root) / "app" / "overlay" / "assets" / "app.ico", workdir=Path(repo_root))
-        created.append(lnk)
-    return created
+        changed.append(lnk)
+    return changed
 
 
 def remove_shortcuts(folders: "dict[str, Path]") -> "list[Path]":
@@ -146,9 +189,11 @@ def _run_shortcut(args: argparse.Namespace) -> int:
         if not removed:
             print("No shortcuts to remove.")
         return 0
+    existed = {Path(folder) / SHORTCUT_NAME for folder in folders.values()
+               if (Path(folder) / SHORTCUT_NAME).exists()}
     created = ensure_shortcuts(REPO_ROOT, startup=args.startup, folders=folders)
     for lnk in created:
-        print(f"Created: {lnk}")
+        print(f"{'Updated' if lnk in existed else 'Created'}: {lnk}")
     if not created:
         print("The shortcuts are already there.")
     print("Remove them with: python -m app shortcut --remove")

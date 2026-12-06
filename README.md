@@ -79,8 +79,11 @@ what to ask next time.
    and your hypotheses. A hypothesis can't be saved without what would prove
    it wrong.
 3. `precheck`: confirm both sides of the call have sound.
-4. Double-click `start-overlay.bat` (or the desktop icon `setup` adds), pick a
-   project, and record. The overlay stays in the Windows tray between calls.
+4. Double-click the **Product Discovery Agent** desktop icon `setup` adds (it
+   opens with a short loading banner, no console window), pick a project, and
+   record. `start-overlay.bat` does the same with a visible console. The
+   overlay stays in the Windows tray between calls. While recording, `▁`
+   folds it into a small pill that shows the timer and one health light.
 5. Afterwards: `extract --all --yes` pulls the claims,
    `synthesize --yes` rebuilds the tree (run it without `--yes` first to see the cost;
    `extract` ends by naming this step, and `standing` and the hub say when the tree

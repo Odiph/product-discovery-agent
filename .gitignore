@@ -96,3 +96,5 @@ models/
 # The overlay's remembered coach start modes (app/overlay/coach_memory.py).
 .overlay-settings.json
 .overlay-settings.json.tmp
+.overlay-position.json
+.overlay-position.json.tmp

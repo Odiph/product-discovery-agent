@@ -5,6 +5,11 @@ title Product Discovery Agent -- overlay
 REM One-button launch of the floating record overlay: translucent, always on
 REM top, picks a project and runs the interview.
 REM
+REM The desktop icon no longer runs this file (2026-12-06): it runs
+REM `pythonw.exe -m app.overlay.launch`, which keeps the same console HIDDEN
+REM and shows a loading banner instead (see app/overlay/launch.py). This file
+REM still works when run by hand, and shows its console as a live log.
+REM
 REM This window is MINIMIZED, never hidden, and never launched with
 REM pythonw.exe. That is not cosmetic. The overlay stops an interview by
 REM sending CTRL_BREAK_EVENT to the interview's process group with

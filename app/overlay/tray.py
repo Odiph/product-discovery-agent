@@ -1,4 +1,5 @@
-"""The overlay's Windows tray icon: Open (the default click) and Quit.
+"""The overlay's Windows tray icon: Open (the default click), Star on GitHub,
+Send feedback, and Quit.
 
 The tray does not list projects or start recordings: it shows the overlay,
 whose picker stays the only place a project is chosen (the user, 2026-11-25:
@@ -12,6 +13,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from app.overlay.links import FEEDBACK_URL, REPO_URL, open_url
+
 ICON_PATH = Path(__file__).resolve().parent / "assets" / "app.ico"
 TRAY_NAME = "product-discovery-agent"
 TRAY_TITLE = "Product Discovery Agent"
@@ -23,11 +26,17 @@ class Tray:
         *,
         on_open: "Callable[[], None]",
         on_quit: "Callable[[], None]",
+        on_star: "Optional[Callable[[], None]]" = None,
+        on_feedback: "Optional[Callable[[], None]]" = None,
         icon_path: Path = ICON_PATH,
         backend: "Optional[Any]" = None,
     ) -> None:
         self._on_open = on_open
         self._on_quit = on_quit
+        # Opening a browser is safe from pystray's thread, so these need no
+        # hand-off to Tk. `open_url` is looked up at call time (tests patch it).
+        self._on_star = on_star or (lambda: open_url(REPO_URL))
+        self._on_feedback = on_feedback or (lambda: open_url(FEEDBACK_URL))
         self._icon_path = icon_path
         self._backend = backend
         self._icon: "Optional[Any]" = None
@@ -44,6 +53,8 @@ class Tray:
             image = Image.open(self._icon_path)
         menu = backend.Menu(
             backend.MenuItem("Open", lambda _icon, _item: self._on_open(), default=True),
+            backend.MenuItem("Star on GitHub", lambda _icon, _item: self._on_star()),
+            backend.MenuItem("Send feedback", lambda _icon, _item: self._on_feedback()),
             backend.MenuItem("Quit", lambda _icon, _item: self._on_quit()),
         )
         self._icon = backend.Icon(TRAY_NAME, image, TRAY_TITLE, menu=menu)

@@ -21,6 +21,7 @@ from app import project_meta
 from app import projects as projects_mod
 from app.overlay import crashlog
 from app.overlay.coach_memory import SETTINGS_FILENAME, CoachMemory
+from app.overlay.position_memory import POSITION_FILENAME, PositionMemory
 from app.overlay.controller import OverlayController
 from app.overlay.session import InterviewSession
 from app.overlay.single_instance import EXIT_SIGNALLED, SingleInstance, show_running
@@ -87,6 +88,7 @@ def _start_ui(
     window_factory: "Optional[Callable[..., Any]]" = None,
     tray_factory: "Optional[Callable[..., Any]]" = None,
     controller_factory: "Callable[..., OverlayController]" = OverlayController,
+    splash_factory: "Optional[Callable[..., Any]]" = None,
 ) -> int:
     if window_factory is None:
         # Imported here: tkinter must not be a module-scope import on a
@@ -136,7 +138,15 @@ def _start_ui(
         on_quit=lambda: controller.on_quit_requested(_close),
         on_quit_confirmed=lambda: controller.on_quit_confirmed(),
         on_quit_cancelled=lambda: controller.on_quit_cancelled(),
+        position_memory=PositionMemory(REPO_ROOT / POSITION_FILENAME),
     )
+    # The loading banner comes first on every launch the user can see
+    # (2026-12-06). The overlay is withdrawn at once, before Tk draws anything,
+    # and shown when the banner is done. A logon start (`--hidden`) has nobody
+    # watching, so it gets no banner.
+    use_banner = not hidden
+    if use_banner:
+        window.hide()
     controller = controller_factory(
         window=window, list_projects=active_projects, start_session=_start,
         coach_memory=CoachMemory(REPO_ROOT / SETTINGS_FILENAME),
@@ -170,6 +180,8 @@ def _start_ui(
     window.place_top_right()
     if hidden and tray_running[0]:
         window.hide()
+    if use_banner:
+        _open_banner(window, splash_factory)
     controller.attach(window.root)
     print("Overlay running. In the tray when hidden; Escape hides, Ctrl+Q or the tray's Quit quits.")
     if log_path is not None:
@@ -182,6 +194,29 @@ def _start_ui(
         # or the overlay never exits. Found live 2026-11-26. `stop` is idempotent.
         tray.stop()
     return 0
+
+
+def _open_banner(window: Any, splash_factory: "Optional[Callable[..., Any]]") -> None:
+    """Shows the loading banner over the withdrawn overlay, which appears when
+    the banner is done. A banner is never a reason not to record: if it cannot
+    be built or started, the overlay is shown at once."""
+
+    def _reveal() -> None:
+        window.show()
+        # Placed again now it is mapped: a withdrawn window may report no width.
+        window.place_top_right()
+
+    try:
+        if splash_factory is None:
+            from app.overlay.splash import build as splash_factory
+        banner = splash_factory(window.root, on_done=_reveal)
+        banner.start()
+        # Everything the overlay needs is built by now; only Tk's loop is left.
+        banner.mark_ready()
+    except Exception as exc:  # noqa: BLE001 -- see the docstring
+        logger.warning("loading banner not available, opening the overlay (%s: %s)",
+                       type(exc).__name__, exc)
+        window.show()
 
 
 if __name__ == "__main__":

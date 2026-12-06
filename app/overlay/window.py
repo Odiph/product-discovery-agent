@@ -10,10 +10,21 @@ places has to be named here or the two drift.
 
 from __future__ import annotations
 
+import time
 import tkinter as tk
 from typing import Any, Callable, Optional, Sequence
 
 from app.device_words import DEVICE_WRAP_PX
+from app.overlay.floater_model import (
+    COACH_BLINK_S,
+    HEALTH_BAD,
+    HEALTH_OK,
+    HEALTH_WARN,
+    floater_view,
+    is_click,
+    on_a_monitor as _on_a_monitor,
+    snap,
+)
 from app.overlay.model import (
     COACH_GENERAL_OFF_HINT,
     COACH_GENERAL_TAG,
@@ -64,6 +75,17 @@ ACCENT_COACH = "#d97757"
 # each other on a translucent panel at arm's length -- so it is pushed toward
 # gold, away from the clay's red, while staying clearly not-red.
 ACCENT_HINT = "#e3b341"
+# The floater's "all healthy" light. The only green on this surface, and only on the
+# pill: the full panel draws nothing at all when things are fine.
+ACCENT_OK = "#46a758"
+
+# The floater (2026-12-06). The control that folds the panel into it, and the
+# name its spot is remembered under.
+FOLD_GLYPH = "\u2581"
+FLOATER_NAME = "floater"
+# At most 8 cells, 3px each: the bar sits in the NEXT QUESTION header beside
+# skip, undo and asked, and must not be what widens the panel (review 2026-12-06).
+COVERAGE_CELLS = 8
 
 # What "bigger" means. 1.6 rather than a timid 1.25: the reason to enlarge
 # this window is that a suggestion could not be read at a glance mid-sentence,
@@ -74,10 +96,20 @@ EXPANDED_SCALE = 1.6
 FONT_LABEL = ("Segoe UI", 8, "bold")
 FONT_BODY = ("Segoe UI", 13)
 FONT_QUESTION = ("Segoe UI", 15, "bold")
-FONT_TIMER = ("Consolas", 12)
+FONT_TIMER = ("Consolas", 12, "bold")
 # The idle control carries the whole surface; letter-spacing is not available
-# in tkinter, so weight and size do the work instead.
-FONT_RECORD = ("Segoe UI", 12, "bold")
+# in tkinter, so weight and size do the work instead. Consolas bold since the
+# arcade look (2026-12-06): it is the banner's type.
+FONT_RECORD = ("Consolas", 12, "bold")
+# Section titles and the controls' own words (REC, STOP, NEXT QUESTION, COACH):
+# the banner's Consolas bold. Only titles: every sentence read mid-call (the
+# question, the coach line, hints, status) stays Segoe UI, which reads faster.
+FONT_TITLE = ("Consolas", 9, "bold")
+# The chrome glyphs (fold, size) are in neither Segoe UI nor Consolas, and Tk
+# does not fall back for them: they drew as boxes with an X (2026-12-06).
+FONT_GLYPH = ("Segoe UI Symbol", 9)
+# The panel's frame, the banner's own.
+FRAME_PX = 2
 
 # Between the two gestures on the idle sub-label. A middle dot rather than a
 # comma: they are two independent instructions, not a list.
@@ -114,6 +146,9 @@ class OverlayWindow:
         on_quit_confirmed: "Callable[[], None]" = lambda: None,
         on_quit_cancelled: "Callable[[], None]" = lambda: None,
         root: "Optional[Any]" = None,
+        position_memory: "Optional[Any]" = None,
+        clock: "Callable[[], float]" = time.monotonic,
+        on_a_monitor: "Callable[[int, int], bool]" = _on_a_monitor,
     ) -> None:
         self._on_quit_confirmed = on_quit_confirmed
         self._on_quit_cancelled = on_quit_cancelled
@@ -143,7 +178,8 @@ class OverlayWindow:
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", WINDOW_ALPHA)
 
-        self._body = tk.Frame(self.root, bg=BG)
+        self._body = tk.Frame(self.root, bg=BG, highlightthickness=FRAME_PX,
+                              highlightbackground=BG_BUTTON, highlightcolor=BG_BUTTON)
         self._body.pack(fill="both", expand=True)
         self._drag_origin: "tuple[int, int]" = (0, 0)
         self._bind_dragging()
@@ -165,6 +201,20 @@ class OverlayWindow:
         self._hint: "Optional[str]" = None
         self._hint_job: "Optional[Any]" = None
 
+        # The floater: a property of the window, like `_expanded`, never of
+        # `OverlayState`. `_press_at` is where the current press began; None
+        # means "no press of the pill's own", so the release of the click that
+        # FOLDED the panel cannot be read as a click that opens it again.
+        self.floating = False
+        self._positions = position_memory
+        self._clock = clock
+        self._on_a_monitor = on_a_monitor
+        self._panel_at: "Optional[tuple[int, int]]" = None
+        self._press_at: "Optional[tuple[int, int]]" = None
+        self._coach_seen: "Optional[str]" = None
+        self._coach_since = 0.0
+        self.coach_dot_colour: "Optional[str]" = None
+
     # --- window chrome ----------------------------------------------------
 
     def _bind_dragging(self) -> None:
@@ -176,6 +226,7 @@ class OverlayWindow:
         call window, and where they want it depends on their layout."""
         self.root.bind("<ButtonPress-1>", self._remember_drag_origin)
         self.root.bind("<B1-Motion>", self._drag)
+        self.root.bind("<ButtonRelease-1>", self._released)
         # Escape alone must not end a live interview. It is a reflex key, and
         # far easier to hit by accident than the record control the Ctrl guard
         # protects -- guarding the click and leaving this open would defeat
@@ -246,6 +297,115 @@ class OverlayWindow:
 
     def _remember_drag_origin(self, event: Any) -> None:
         self._drag_origin = (event.x_root, event.y_root)
+        self._press_at = (event.x_root, event.y_root)
+
+    def _released(self, event: Any) -> None:
+        """On the pill: a click opens the panel, a drag settles against the
+        nearest edge and is remembered. Anywhere else: nothing."""
+        press, self._press_at = self._press_at, None
+        if not self.floating or press is None:
+            return
+        if is_click(event.x_root - press[0], event.y_root - press[1]):
+            self.unfold()
+            return
+        self.root.update_idletasks()
+        x, y = snap(self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width(),
+                    self.root.winfo_height(), self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        self.root.geometry(f"+{x}+{y}")
+        if self._positions is not None:
+            self._positions.remember(FLOATER_NAME, (x, y))
+
+    # --- the floater --------------------------------------------------------
+
+    def fold(self, _event: Any = None) -> str:
+        """Panel to pill. Only while recording; a no-op otherwise."""
+        if self.floating or self._state.phase not in ("recording", "stopping"):
+            return "break"
+        self.root.update_idletasks()
+        panel_x, panel_y, panel_w = self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width()
+        self._panel_at = (panel_x, panel_y)
+        self._press_at = None
+        self.floating = True
+        self._refit()
+        self.root.update_idletasks()
+        width, height = self.root.winfo_reqwidth(), self.root.winfo_reqheight()
+        remembered = self._positions.get(FLOATER_NAME) if self._positions is not None else None
+        if remembered is not None and not self._on_a_monitor(*remembered):
+            remembered = None
+        x, y = remembered if remembered is not None else (panel_x + panel_w - width, panel_y)
+        x, y = snap(x, y, width, height, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        self.root.geometry(f"+{x}+{y}")
+        return "break"
+
+    def unfold(self) -> None:
+        """Pill to panel, back where the panel was."""
+        if not self.floating:
+            return
+        self.floating = False
+        # The pill's edge says nothing about where the panel goes: without
+        # this the panel first lined up with the pill, then jumped back.
+        self._unfolding = True
+        try:
+            self._refit()
+        finally:
+            self._unfolding = False
+        if self._panel_at is not None:
+            self.root.geometry(f"+{self._panel_at[0]}+{self._panel_at[1]}")
+
+    def _refit(self) -> None:
+        # See `_toggle_size`: an overrideredirect window keeps its old size
+        # unless the geometry is released.
+        try:
+            self.root.geometry("")
+        except Exception:  # noqa: BLE001 -- a headless/fake root need not have it
+            pass
+        self.render(self._state)
+
+    def _coach_colour(self, view: Any) -> str:
+        if not view.coach_lit:
+            self._coach_seen = None
+            return BG_BUTTON
+        now = self._clock()
+        if self._state.coach_primary != self._coach_seen:
+            self._coach_seen, self._coach_since = self._state.coach_primary, now
+        age = now - self._coach_since
+        if age < COACH_BLINK_S and int(age) % 2 == 1:
+            return BG_BUTTON
+        return ACCENT_COACH
+
+    def _draw_floater(self, state: OverlayState) -> None:
+        """The pill: record dot and timer, one health light and its word, the
+        coverage bar, the coach dot. Nothing on it is a control: a click
+        anywhere opens the panel, a drag moves it."""
+        view = floater_view(state)
+        light = {HEALTH_OK: ACCENT_OK, HEALTH_WARN: ACCENT_HINT, HEALTH_BAD: ACCENT}.get(view.health, FG_DIM)
+        pill = tk.Frame(self._body, bg=BG, highlightthickness=2, highlightbackground=BG_BUTTON,
+                        highlightcolor=BG_BUTTON, cursor="hand2")
+        pill.pack()
+        row = tk.Frame(pill, bg=BG)
+        row.pack(padx=8, pady=4)
+        self._label(row, "●", font=FONT_LABEL, fg=ACCENT).pack(side="left", padx=(0, 4))
+        self._label(row, view.timer, font=FONT_TIMER, fg=FG).pack(side="left", padx=(0, 10))
+        self._label(row, "■", font=FONT_LABEL, fg=light).pack(side="left", padx=(0, 4))
+        self._label(row, view.word, font=FONT_LABEL, fg=light).pack(side="left", padx=(0, 10))
+        if view.coverage is not None:
+            self._coverage_bar(row, *view.coverage, bg=BG).pack(side="left", padx=(0, 10))
+        self.coach_dot_colour = self._coach_colour(view)
+        self._label(row, "●", font=FONT_LABEL, fg=self.coach_dot_colour).pack(side="left")
+
+    def _coverage_bar(self, parent: Any, asked: int, total: int, *, bg: str,
+                      cells: int = COVERAGE_CELLS, cell_px: int = 3, height: int = 8) -> Any:
+        """The banner's segmented bar, in small: `asked` of `total`, in clay."""
+        count = max(1, min(total, cells))
+        lit = round(count * asked / total) if total else 0
+        gap = 2
+        canvas = tk.Canvas(parent, width=count * (cell_px + gap) - gap, height=height, bg=bg,
+                           highlightthickness=0, borderwidth=0)
+        for i in range(count):
+            x0 = i * (cell_px + gap)
+            canvas.create_rectangle(x0, 0, x0 + cell_px, height, width=0,
+                                    fill=ACCENT_COACH if i < lit else BG_BUTTON)
+        return canvas
 
     def _drag(self, event: Any) -> None:
         start_x, start_y = self._drag_origin
@@ -279,15 +439,55 @@ class OverlayWindow:
 
     def render(self, state: OverlayState) -> None:
         self._state = state
+        keep_edge = not self.floating and not getattr(self, "_unfolding", False)
+        right_edge = self._right_edge() if keep_edge else None
         for child in self._body.winfo_children():
             child.destroy()
-        if state.phase == "recording" or state.phase == "stopping":
+        if self.floating and (state.phase not in ("recording", "stopping") or state.quit_confirming):
+            # The pill exists only while recording: the end of one, however it
+            # ended, brings the panel back where it was. So does the tray's
+            # "Stop the recording and quit?", whose answer is on the panel.
+            self.floating = False
+            try:
+                self.root.geometry("")
+                if self._panel_at is not None:
+                    self.root.geometry(f"+{self._panel_at[0]}+{self._panel_at[1]}")
+            except Exception:  # noqa: BLE001 -- a headless/fake root need not have it
+                pass
+        if self.floating:
+            self._draw_floater(state)
+        elif state.phase == "recording" or state.phase == "stopping":
             self._draw_recording(state)
         elif state.phase == "picking":
             self._draw_picking()
         else:
             self._draw_idle(state)
         self.root.update_idletasks()
+        if right_edge is not None and not self.floating:
+            self._keep_right_edge(right_edge)
+
+    def _right_edge(self) -> "Optional[int]":
+        """Where the panel's right edge is, when the panel sits on the right
+        half of the main screen (or past it, on a monitor to the right), else
+        None. A panel placed top-right that grows when recording starts must
+        grow to the LEFT: growing right pushed it off the screen (2026-12-06)."""
+        try:
+            x = int(self.root.geometry().split("+")[1])
+            width = self.root.winfo_reqwidth()
+            if x + width / 2 <= self.root.winfo_screenwidth() / 2:
+                return None
+            return x + width
+        except Exception:  # noqa: BLE001 -- a headless/fake root need not have it
+            return None
+
+    def _keep_right_edge(self, right_edge: int) -> None:
+        try:
+            y = int(self.root.geometry().split("+")[2])
+            x = right_edge - self.root.winfo_reqwidth()
+            if x != int(self.root.geometry().split("+")[1]):
+                self.root.geometry(f"+{x}+{y}")
+        except Exception:  # noqa: BLE001 -- a headless/fake root need not have it
+            pass
 
     # --- size ------------------------------------------------------------------------
 
@@ -341,9 +541,14 @@ class OverlayWindow:
         label = self._label(
             parent,
             "⤢" if not self._expanded else "⤡",
-            font=self._f(FONT_LABEL), fg=FG_DIM, bg=bg, cursor="hand2",
+            font=self._f(FONT_GLYPH), fg=FG_DIM, bg=bg, cursor="hand2",
         )
         label.bind("<Button-1>", self._toggle_size)
+        return label
+
+    def _fold_control(self, parent, *, bg):
+        label = self._label(parent, FOLD_GLYPH, font=self._f(FONT_GLYPH), fg=FG_DIM, bg=bg, cursor="hand2")
+        label.bind("<Button-1>", self.fold)
         return label
 
     def _label(self, parent, text, *, font, fg=FG, **kwargs):
@@ -613,7 +818,7 @@ class OverlayWindow:
         # row: that it is running, for how long, which project, and how to
         # stop.
         self._label(header, "●", font=self._f(FONT_BODY), fg=ACCENT).pack(side="left", padx=(0, 6))
-        self._label(header, "REC", font=self._f(FONT_LABEL), fg=ACCENT).pack(side="left", padx=(0, 10))
+        self._label(header, "REC", font=self._f(FONT_TITLE), fg=ACCENT).pack(side="left", padx=(0, 10))
         self._label(header, format_elapsed(state.elapsed_s), font=self._f(FONT_TIMER), fg=FG).pack(side="left")
         self._label(
             header, state.project or "", font=self._f(FONT_LABEL), fg=FG_DIM,
@@ -621,7 +826,7 @@ class OverlayWindow:
 
         stopping = state.phase == "stopping"
         stop = tk.Label(
-            header, text="stopping..." if stopping else "STOP", font=self._f(FONT_LABEL),
+            header, text="stopping..." if stopping else "STOP", font=self._f(FONT_TITLE),
             fg=FG_DIM if stopping else FG, bg=BG_PANEL, padx=8, pady=3,
             cursor="" if stopping else "hand2",
         )
@@ -632,6 +837,9 @@ class OverlayWindow:
         # which is exactly the habit the guard on STOP depends on them NOT
         # having.
         self._size_control(header, bg=BG_PANEL).pack(side="right", padx=(0, 10))
+        # Fold into the floater. Not armed, like the size control: folding costs
+        # nothing and a click on the pill brings the panel straight back.
+        self._fold_control(header, bg=BG_PANEL).pack(side="right", padx=(0, 10))
         if not stopping:
             # Ctrl-armed like the record control, and this is the direction
             # that actually costs something: a stray click here ends a live
@@ -668,7 +876,7 @@ class OverlayWindow:
                 question.pack(fill="x", padx=PAD, pady=(0, 6))
                 head = tk.Frame(question, bg=BG_PANEL)
                 head.pack(fill="x", padx=8, pady=(6, 0))
-                self._label(head, "NEXT QUESTION", font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL).pack(side="left")
+                self._label(head, "NEXT QUESTION", font=self._f(FONT_TITLE), fg=FG_DIM, bg=BG_PANEL).pack(side="left")
                 # Packed right to left: undo (while it lasts), skip, then the count.
                 if state.shows_undo:
                     self._link(head, "undo", self._on_undo_skip, bg=BG_PANEL).pack(side="right", padx=(8, 0))
@@ -684,6 +892,11 @@ class OverlayWindow:
                     self._label(
                         head, state.progress_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL
                     ).pack(side="right")
+                # Outside the note's branch on purpose: drawn whether or not a
+                # refused `asked ›` note shows, so nothing to its right moves.
+                if state.total_count:
+                    self._coverage_bar(head, state.asked_count, state.total_count, bg=BG_PANEL).pack(
+                        side="right", padx=(0, 8))
                 self._label(
                     question, state.question_line, font=self._f(FONT_QUESTION), fg=FG, bg=BG_PANEL,
                     wraplength=self._px(WRAP_PX),
@@ -712,7 +925,7 @@ class OverlayWindow:
             coach_head = tk.Frame(coach, bg=coach_bg)
             coach_head.pack(fill="x", padx=8 if state.has_coach_line else 0, pady=(6, 0))
             self._label(
-                coach_head, "COACH", font=self._f(FONT_LABEL), fg=ACCENT_COACH, bg=coach_bg,
+                coach_head, "COACH", font=self._f(FONT_TITLE), fg=ACCENT_COACH, bg=coach_bg,
             ).pack(side="left")
             if state.coach_general:
                 self._label(

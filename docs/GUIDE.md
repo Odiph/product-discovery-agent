@@ -33,8 +33,9 @@ one prompt and a checklist.
    opens a local page for the brief, survey and hypotheses. The coach judges
    every question against them.
 4. Check both audio sides carry sound: `.venv\Scripts\python.exe -m app precheck`.
-5. Record: double-click `start-overlay.bat` (or the **Product Discovery Agent**
-   desktop icon), or run
+5. Record: double-click the **Product Discovery Agent** desktop icon (a short
+   loading banner, then the overlay; no console window), or
+   `start-overlay.bat` (the same, with a visible console for its log), or run
    `.venv\Scripts\python.exe -m app start`. Stop with Ctrl+C.
 6. Afterwards: `render` for a readable transcript, `extract` to pull claims
    into the corpus, and `hub` to review the opportunity tree and where each
@@ -232,11 +233,18 @@ menu on Windows (`setup --no-shortcuts` skips it). Make or remove them any time:
 - `python -m app shortcut --startup`: also open it, hidden in the tray, when you log on
 - `python -m app shortcut --remove`: delete them
 
+The icon opens with a short loading banner, then the overlay. No console
+window appears: the one the overlay needs to stop a recording is kept hidden.
+Any key, or a click on the banner, skips it. If the overlay cannot start, a
+message box names the log to read. Icons made by an older version open
+`start-overlay.bat` instead; run `python -m app shortcut` once to update them.
+
 The overlay lives in the Windows tray until you quit it:
 
 | You do | What happens |
 |---|---|
 | Click the icon, or the tray icon | The overlay comes forward at the project list. If it is already open, it comes forward; a second one never opens |
+| Tray menu **Star on GitHub** / **Send feedback** | Opens the project's GitHub page, or a new issue there, in your browser |
 | Escape (while not recording) | Hides it to the tray. A live recording is never hidden |
 | Tray menu **Quit** | Quits. During a recording it first asks "Stop the recording and quit?" on the overlay, and keeps recording until you answer; Escape answers no |
 | Ctrl+Q | Quits when not recording. During a recording it only reminds you how to stop |
@@ -284,6 +292,20 @@ transcript with its time, so nothing is lost after the call.
 
 The overlay shows the state the interview actually reached, not just the
 button you clicked.
+
+**Fold it into a floater (▁).** While recording, the **▁** next to the size
+control folds the panel into a small pill: the record dot and timer, one light
+with a word, the questions asked as a small bar (when there is a script), and the
+coach dot (lit while a suggestion is on the panel; it blinks for a few seconds
+when a new one arrives). The light is green **OK** when everything is fine.
+Amber means look at the panel: **CALL?** or **MIC?** (that side's audio or
+transcript), **LAG**, **COACH?**, or **SWITCHED** (a device just changed). Grey
+**MIC OFF** means you released the microphone, and red **STOPPED** means
+transcription stopped. A click on the pill opens the panel. A drag moves the pill;
+it snaps to a screen edge when dropped close to one, and comes back to the same
+spot next time (`.overlay-position.json`). The pill has no Stop and no mute: open
+the panel for those (the tray's Quit opens it to ask). It never opens by itself, and it goes back to the panel when
+the recording ends.
 
 ### Devices during a recording
 

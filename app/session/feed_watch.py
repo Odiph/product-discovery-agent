@@ -89,6 +89,20 @@ QUIET_DBFS_MAX = -50.0
 # module to the case it exists for.
 DEFAULT_IDLE_WHEN_QUIET_FOR = frozenset({SPEAKER_INTERVIEWER})
 
+# How long the OTHER side must have paused, since this side last spoke, before this
+# side's silence counts. Added 2026-12-06: a real interview raised the interviewee
+# alarm several times while the interviewer talked straight through each window,
+# with only short breaths between sentences. Nobody answers during a monologue;
+# silence there is expected. 15s is well above a mid-speech pause and far short of
+# how long a person waits for an answer before speaking again. Counted on segment
+# ARRIVAL, and the open gap up to now counts, so "asked, then waited" is room.
+ROOM_S = 15.0
+# Past this much silence the room rule no longer holds the alert back (review,
+# 2026-12-06): an interviewer who never pauses, or bleed and "mm-hm"s on the mic,
+# must not hide a dead call feed for the whole interview. Set above the longest
+# monologue false alarm seen; a side's ceiling is never below twice its window.
+ROOM_CEILING_S = 180.0
+
 KIND_NOT_TRANSCRIBING = "not-transcribing"
 KIND_RECOVERED = "recovered"
 
@@ -108,6 +122,8 @@ class FeedWatchConfig:
 
     idle_when_quiet_for: "AbstractSet[str]" = DEFAULT_IDLE_WHEN_QUIET_FOR
     quiet_dbfs_max: float = QUIET_DBFS_MAX
+    room_s: float = ROOM_S
+    room_ceiling_s: float = ROOM_CEILING_S
 
     def silence_for(self, speaker: str) -> float:
         """This side's window. One lookup, so no caller can read the shared
@@ -147,6 +163,13 @@ class FeedWatch:
         # on the STT thread, where the segment hook runs.
         self._others_at_last: "dict[str, int]" = {s: 0 for s in self._speakers}
         self._alerted_at: "dict[str, Optional[float]]" = {s: None for s in self._speakers}
+        # Per side: the longest gap between the OTHER sides' segments since this
+        # side last spoke, and when the last of those (or this side's own last
+        # segment) arrived. O(1) per segment, like the counts above.
+        self._room: "dict[str, float]" = {s: 0.0 for s in self._speakers}
+        # None until anyone has spoken: the quiet before the first word is the
+        # recording starting, not a pause someone left to be answered.
+        self._room_from: "dict[str, Optional[float]]" = {s: None for s in self._speakers}
 
     def note_segment(self, speaker: str, *, at_s: float) -> None:
         """A finalized segment arrived. Runs on the STT stream thread, so it
@@ -156,6 +179,26 @@ class FeedWatch:
         self._counts[speaker] += 1
         self._last_at[speaker] = at_s
         self._others_at_last[speaker] = self._other_count(speaker)
+        for side in self._speakers:
+            started = self._room_from[side]
+            if side == speaker:
+                self._room[side] = 0.0
+            elif started is not None:
+                self._room[side] = max(self._room[side], at_s - started)
+            self._room_from[side] = at_s
+
+    def _room_ceiling(self, speaker: str) -> float:
+        """Past this, silence is reported without room. Never below twice the
+        side's own window, so the microphone (180s window) still gets the room
+        rule rather than having the ceiling cancel it."""
+        return max(self._config.room_ceiling_s, 2 * self._config.silence_for(speaker))
+
+    def _left_room(self, speaker: str, elapsed_s: float) -> bool:
+        """Whether the other sides paused long enough, since this side last
+        spoke, for this side to have answered. The open gap up to now counts."""
+        started = self._room_from[speaker]
+        open_gap = 0.0 if started is None else elapsed_s - started
+        return max(self._room[speaker], open_gap) >= self._config.room_s
 
     def _other_count(self, speaker: str) -> int:
         return sum(count for other, count in self._counts.items() if other != speaker)
@@ -184,6 +227,9 @@ class FeedWatch:
             return False
         others_since = self._other_count(speaker) - self._others_at_last[speaker]
         if others_since < self._config.min_other_segments:
+            return False
+        if (self._since_s(speaker, elapsed_s) < self._room_ceiling(speaker)
+                and not self._left_room(speaker, elapsed_s)):
             return False
         return not self._quiet_enough_to_excuse(speaker, levels)
 
