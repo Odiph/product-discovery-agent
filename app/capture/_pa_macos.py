@@ -12,8 +12,9 @@ PortAudio's own list, which is only re-read on a fresh initialise):
   offered as a microphone, so the interviewer side cannot land on it by default;
 - every other device appears once, with its own input and output channels.
 
-The interviewee's default (`get_default_wasapi_loopback`) is the first virtual
-device. There is no "loopback of the default output" on macOS, so this is the
+The interviewee's default (`get_default_wasapi_loopback`) is the device
+`PDA_CALL_DEVICE` names when it is set (an error if none matches), otherwise
+the first virtual device. There is no "loopback of the default output" on macOS, so this is the
 honest equivalent: the device the operator routed the call into.
 """
 
@@ -52,12 +53,19 @@ def call_device_hint() -> Optional[str]:
     return value.casefold() or None
 
 
-def is_virtual(name: str) -> bool:
-    folded = name.casefold()
+def is_call_device(name: str) -> bool:
+    """Whether `name` is the device `PDA_CALL_DEVICE` names."""
     hint = call_device_hint()
-    if hint is not None:
-        return hint in folded
-    return any(h in folded for h in VIRTUAL_DEVICE_HINTS)
+    return hint is not None and hint in name.casefold()
+
+
+def is_virtual(name: str) -> bool:
+    """A device that carries the call, never offered as a microphone: the one
+    `PDA_CALL_DEVICE` names AND every known virtual driver. Naming one device
+    must not turn BlackHole back into a microphone (review, 2026-12-13): both
+    streams would then record the call."""
+    folded = name.casefold()
+    return is_call_device(name) or any(h in folded for h in VIRTUAL_DEVICE_HINTS)
 
 
 def _entry(index: int, name: str, *, rate: float, ins: int, outs: int, loopback: bool) -> dict:
@@ -80,8 +88,16 @@ def _system_default(kind: str) -> int:
         return -1
 
 
-# How much unread input an input stream keeps before dropping the oldest.
-_INPUT_BUFFER_S = 5.0
+# How much unread input an input stream keeps before dropping the oldest, in
+# capture frames (`frames_per_buffer`, one period of the capture loop). The
+# loop reads ONE frame per period and does not catch up after a stall
+# (`stream.py`, `_pace_frames`), so whatever sits here beyond a frame is how
+# late this side runs against the other. Three frames absorb callback jitter;
+# the review of 2026-12-13 found that a 5 s buffer could leave one side up to
+# 5 s behind for the rest of the call. Without a frame size (never, from the
+# capture code) the cap falls back to `_INPUT_BUFFER_FALLBACK_S`.
+_INPUT_BUFFER_FRAMES = 3
+_INPUT_BUFFER_FALLBACK_S = 1.0
 
 
 class _Stream:
@@ -92,14 +108,17 @@ class _Stream:
     capture loop reads only once a whole frame is available -- so a 100 ms
     frame at a Bluetooth headset's 24 kHz (2400 frames) never fit, and every
     frame came out synthesized silence. The callback fills a buffer of ours
-    instead, sized in seconds, which behaves like WASAPI's."""
+    instead, a few capture frames deep, which behaves like WASAPI's."""
 
-    def __init__(self, stream: Any, *, is_input: bool, frame_bytes: int = 0, rate: int = 0) -> None:
+    def __init__(self, stream: Any, *, is_input: bool, frame_bytes: int = 0, rate: int = 0,
+                 frames_per_buffer: int = 0) -> None:
         self._stream = stream
         self._is_input = is_input
         self._frame_bytes = frame_bytes
         self._buffer = bytearray()
-        self._limit = int(_INPUT_BUFFER_S * rate) * frame_bytes
+        limit_frames = (_INPUT_BUFFER_FRAMES * frames_per_buffer if frames_per_buffer > 0
+                        else int(_INPUT_BUFFER_FALLBACK_S * rate))
+        self._limit = limit_frames * frame_bytes
         self._overflowed = False
         self._lock = threading.Lock()
         stream.start()
@@ -192,9 +211,17 @@ class PyAudio:
         return len(self._entries)
 
     def get_default_wasapi_loopback(self) -> dict:
-        for entry in self._entries:
-            if entry["isLoopbackDevice"]:
-                return dict(entry)
+        loopbacks = [e for e in self._entries if e["isLoopbackDevice"]]
+        if call_device_hint() is not None:
+            named = [e for e in loopbacks if is_call_device(e["name"][: -len(LOOPBACK_SUFFIX)])]
+            if named:
+                return dict(named[0])
+            raise LookupError(
+                f"No input device matches PDA_CALL_DEVICE ({os.environ.get('PDA_CALL_DEVICE', '').strip()!r}). "
+                "Check the name in System Settings -> Sound -> Input, or remove the setting to use BlackHole."
+            )
+        if loopbacks:
+            return dict(loopbacks[0])
         raise LookupError(
             "No virtual audio device (such as BlackHole) was found to record the call from. "
             "Install BlackHole 2ch, route the call app's output to a Multi-Output Device that "
@@ -245,7 +272,8 @@ class PyAudio:
                 )
                 wrapper = _Stream.__new__(_Stream)
                 holder.append(wrapper)
-                wrapper.__init__(raw, is_input=True, frame_bytes=2 * channels, rate=rate)
+                wrapper.__init__(raw, is_input=True, frame_bytes=2 * channels, rate=rate,
+                                 frames_per_buffer=frames_per_buffer)
                 return wrapper
             if output:
                 raw = sd.RawOutputStream(

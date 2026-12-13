@@ -21,6 +21,10 @@ PyAudioWPatch==0.2.12.8; sys_platform == "win32"
 # github.com/spatialaudio/python-sounddevice. It depends on cffi, which is
 # not pinned separately (gate three). The call side is recorded from a
 # virtual loopback device such as BlackHole: see docs/GUIDE.md.
+# BEFORE BUMPING: app/capture/_pa_macos.py calls sounddevice's private
+# `_initialize`, `_terminate` and `_initialized` (there is no public way to
+# re-read the device list). A new version can change them without a warning,
+# and no Windows run would notice: retest on a Mac (`precheck`, both sides).
 sounddevice==0.5.6; sys_platform == "darwin"
 
 # Phase 3 (03-01-PLAN.md Task 1, approved): the live view. Legitimacy verified

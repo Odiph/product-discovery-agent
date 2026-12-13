@@ -30,8 +30,8 @@ def install_stop_handler() -> bool:
     """Routes `SIGBREAK` into the same handler `SIGINT` already uses, so a
     console break raises `KeyboardInterrupt` instead of killing the process.
 
-    Returns whether a handler was installed -- `False` off Windows, where
-    `SIGBREAK` does not exist and `SIGINT` already does the right thing, and
+    Returns whether a handler was installed -- `False` on a platform with
+    neither `SIGBREAK` nor `SIGHUP` (SIGINT already does the right thing), and
     `False` when called off the main thread, where `signal.signal` raises
     `ValueError` by design. The return value is reported rather than logged so
     a caller can decide; this module deliberately holds no logger and no policy.
@@ -43,17 +43,31 @@ def install_stop_handler() -> bool:
     legitimately drive `run_start` from a worker thread, which is how this path
     was found.
 
+    **POSIX (macOS, 2026-12-13): a closed Terminal.** Closing the window the
+    overlay was started from sends SIGHUP to it and to this child, and Python's
+    default for SIGHUP ends the process where it stands -- the same defect as
+    an unrouted break. SIGHUP is re-raised as SIGINT, so it takes whatever stop
+    path SIGINT has at that moment (uvicorn's graceful one during the
+    interview), exactly like the overlay's own Stop, which sends SIGINT there.
+    The return value is then whether that handler went in.
+
     Safe to call more than once: installing the same handler twice is a no-op.
     """
     sigbreak = getattr(signal, "SIGBREAK", None)
-    if sigbreak is None:
-        return False
+    sighup = getattr(signal, "SIGHUP", None)
     try:
-        signal.signal(sigbreak, signal.default_int_handler)
+        if sigbreak is not None:
+            signal.signal(sigbreak, signal.default_int_handler)
+        if sighup is not None:
+            signal.signal(sighup, _hangup_as_interrupt)
     except ValueError:
         # Not the main thread. Nothing can be installed from here.
         return False
-    return True
+    return sigbreak is not None or sighup is not None
+
+
+def _hangup_as_interrupt(_signum, _frame) -> None:
+    signal.raise_signal(signal.SIGINT)
 
 
 def ignore_stop_signals() -> bool:
@@ -85,7 +99,7 @@ def ignore_stop_signals() -> bool:
     Returns whether anything was installed: `False` off the main thread, where
     `signal.signal` raises by design.
     """
-    signals = [signal.SIGINT, getattr(signal, "SIGBREAK", None)]
+    signals = [signal.SIGINT, getattr(signal, "SIGBREAK", None), getattr(signal, "SIGHUP", None)]
     installed = False
     for sig in signals:
         if sig is None:

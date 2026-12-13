@@ -133,7 +133,7 @@ read-only and never returns quotes, transcripts, audio or interviewee names. See
 
 ## Setup (first run on a new machine)
 
-Windows 10/11 or macOS. There is deliberately no devcontainer — a container
+Windows 10/11, or macOS (experimental). There is deliberately no devcontainer: a container
 cannot record the host's sound. macOS has its own steps: see
 [macOS](#macos) below, then come back for the `.env`.
 
@@ -178,9 +178,14 @@ workspace-relative and run from wherever the repository is checked out.
 
 ### macOS
 
+**Experimental.** Tested on an Apple-silicon Mac: install, the demo, the
+overlay, and live capture from the microphone and from a virtual call device.
+Not yet tested: a full recorded interview with transcription, BlackHole
+itself, and Intel Macs. Report what you find in an issue.
+
 Python 3.12 from python.org, or Homebrew's `python@3.12` **plus**
 `python-tk@3.12` (Homebrew's Python has no Tk, and the overlay is a Tk window;
-`setup` checks for it). Apple silicon and Intel both work.
+`setup` checks for it).
 
 ```
 git clone https://github.com/Odiph/product-discovery-agent ~/pda

@@ -14,10 +14,14 @@ this machine 2026-08-05.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-from app.capture.pa_compat import IS_WINDOWS
+# Decided here, not imported from `pa_compat`: that module imports the audio
+# library at load, and the overlay imports this one (through `app.control`)
+# without ever needing PortAudio. Only the interview child should load it.
+IS_WINDOWS = sys.platform == "win32"
 
 # Where the operator fixes a device, by platform.
 _SOUND_SETTINGS = (

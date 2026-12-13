@@ -4,7 +4,7 @@
 the right follow-up question during it, and synthesis into one opportunity
 solution tree after it.</p>
 
-<p align="center">Free and open source (MIT). Windows and macOS. English and Hebrew.</p>
+<p align="center">Free and open source (MIT). Windows, and macOS (experimental). English and Hebrew.</p>
 
 <p align="center"><img src="docs/images/overlay.gif" alt="During the call, the coach suggests a follow-up question" width="100%"></p>
 
@@ -61,8 +61,9 @@ py -3.12 -m venv .venv
 `setup` checks the install and adds a desktop and Start-menu icon that opens
 the overlay.
 
-**On a Mac** (macOS, Python 3.12 from python.org, or Homebrew's with
-`python-tk@3.12`):
+**On a Mac** (experimental: the microphone and a virtual call device are
+tested, a full recorded interview and BlackHole itself not yet; macOS, Python
+3.12 from python.org, or Homebrew's with `python-tk@3.12`):
 
 ```
 git clone https://github.com/Odiph/product-discovery-agent ~/pda
