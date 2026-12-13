@@ -17,6 +17,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
+from app.capture.pa_compat import IS_WINDOWS
+
+# Where the operator fixes a device, by platform.
+_SOUND_SETTINGS = (
+    "Settings -> System -> Sound" if IS_WINDOWS else "System Settings -> Sound"
+)
+
 # Every enumeration below is WASAPI-ONLY, and that is not a preference.
 # Measured on the maintainer's machine 2026-08-15: the same physical microphone is listed
 # once per host API -- MME (0), DirectSound (1) and WASAPI (2) -- and **MME
@@ -79,18 +86,22 @@ def resolve_default_loopback_device(pa) -> DeviceInfo:
     its lifetime."""
     try:
         info = pa.get_default_wasapi_loopback()
-    except OSError as exc:
+    except (OSError, LookupError) as exc:
+        if not IS_WINDOWS:
+            # The macOS backend's own message names BlackHole and the
+            # Multi-Output Device; there is no WASAPI to talk about.
+            raise DeviceOpenError(str(exc)) from exc
+        if isinstance(exc, LookupError):
+            raise DeviceOpenError(
+                "No loopback analogue was found for the default output device. "
+                "Set an output device as default at Settings -> System -> Sound -> "
+                "Output, then retry."
+            ) from exc
         raise DeviceOpenError(
             "No WASAPI loopback device is available. Confirm the WASAPI audio "
             "driver is present (this is a Windows-only feature) and that a "
             "default output device is selected at Settings -> System -> Sound "
             "-> Output."
-        ) from exc
-    except LookupError as exc:
-        raise DeviceOpenError(
-            "No loopback analogue was found for the default output device. "
-            "Set an output device as default at Settings -> System -> Sound -> "
-            "Output, then retry."
         ) from exc
     return _to_device_info(info, is_loopback=True)
 
@@ -111,9 +122,9 @@ def resolve_default_render_device(pa) -> DeviceInfo:
         info = pa.get_default_wasapi_device(d_out=True)
     except OSError as exc:
         raise DeviceOpenError(
-            "No default WASAPI output device is available for the keep-alive "
-            "stream. Confirm a default output device is selected at Settings "
-            "-> System -> Sound -> Output."
+            "No default output device is available for the keep-alive "
+            f"stream. Confirm a default output device is selected at {_SOUND_SETTINGS} "
+            "-> Output."
         ) from exc
     return DeviceInfo(
         index=int(info["index"]),
@@ -133,9 +144,9 @@ def resolve_default_input_device(pa) -> DeviceInfo:
         info = pa.get_default_wasapi_device(d_in=True)
     except OSError as exc:
         raise DeviceOpenError(
-            "No default WASAPI input (microphone) device is available. "
-            "Confirm a microphone is connected and selected at Settings -> "
-            "System -> Sound -> Input."
+            "No default input (microphone) device is available. "
+            f"Confirm a microphone is connected and selected at {_SOUND_SETTINGS} "
+            "-> Input."
         ) from exc
     return _to_device_info(info, is_loopback=False)
 
@@ -328,7 +339,7 @@ def _offer(devices: "Sequence[DeviceInfo]") -> str:
     `display_name`, because the suffix the operator never sees is not a name
     they can be asked to choose between."""
     if not devices:
-        return "(none -- check Windows Sound settings)"
+        return f"(none -- check {_SOUND_SETTINGS})"
     return ", ".join(repr(display_name(d)) for d in devices)
 
 
@@ -355,6 +366,12 @@ def open_capture_stream(pyaudio_module, pa, device: DeviceInfo, *, frames_per_bu
                 f"Could not open '{device.name}' (index {device.index}): {exc}. "
                 "The device may have been unplugged or changed since it was "
                 "resolved; retry from the start."
+            ) from exc
+        if not IS_WINDOWS:
+            raise DeviceOpenError(
+                f"Could not open '{device.name}': {exc}. Check that the app running "
+                "this has microphone access (System Settings -> Privacy & Security "
+                "-> Microphone) and that the device is still connected, then retry."
             ) from exc
         raise DeviceOpenError(
             f"Could not open '{device.name}' (index {device.index}) in shared "

@@ -20,6 +20,9 @@ from typing import Optional
 # so there is no cycle back into this module.
 from app.coach import repetition
 
+# The venv's interpreter as a command the operator types, for messages.
+VENV_PYTHON = ".venv\\Scripts\\python" if os.name == "nt" else ".venv/bin/python"
+
 DEFAULT_ENGINE = "soniox"
 DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_FRAME_MS = 150  # matches the cloud adapters' own real-time pacing window

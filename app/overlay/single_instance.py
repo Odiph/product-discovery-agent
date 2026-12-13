@@ -8,14 +8,26 @@ how a second launch (desktop icon, Start menu, the bat) asks it to show
 itself. Both are kernel objects that vanish with the process: no port, no
 socket, no lock file, so "zero services" stays true and a crash never leaves a
 stale lock behind.
+
+macOS (and other POSIX systems) have no named mutex. There an advisory
+`flock` on a file in the temp folder stands in for the mutex -- the kernel
+drops it when the process dies, so a crash still leaves no stale lock -- and
+a Unix-domain socket next to it stands in for the show event.
 """
 
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import os
+import socket
+import sys
+import tempfile
 import threading
-from ctypes import wintypes
 from typing import Any, Callable, Optional
+
+if sys.platform == "win32":  # pragma: no cover -- Windows only
+    from ctypes import wintypes
 
 MUTEX_NAME = "Local\\ProductDiscoveryAgent.Overlay"
 SHOW_EVENT_NAME = "Local\\ProductDiscoveryAgent.Overlay.Show"
@@ -47,7 +59,7 @@ def _kernel32() -> Any:
     return k
 
 
-class SingleInstance:
+class _WindowsSingleInstance:
     def __init__(self, mutex_name: str = MUTEX_NAME, event_name: "Optional[str]" = SHOW_EVENT_NAME) -> None:
         self._mutex_name = mutex_name
         self._event_name = event_name
@@ -120,6 +132,111 @@ class SingleInstance:
         if self._mutex is not None:
             self._k.CloseHandle(self._mutex)
             self._mutex = None
+
+
+def _posix_path(name: str, suffix: str) -> str:
+    """A short, safe path in the temp folder for a Windows-style object name.
+    Hashed, because a Unix socket path must stay under ~104 bytes."""
+    digest = hashlib.sha256(f"{os.getuid()}:{name}".encode()).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"pda-{digest}{suffix}")
+
+
+class _PosixSingleInstance:
+    """The same contract as the Windows class, over `flock` and a socket."""
+
+    def __init__(self, mutex_name: str = MUTEX_NAME, event_name: "Optional[str]" = SHOW_EVENT_NAME) -> None:
+        self._lock_path = _posix_path(mutex_name, ".lock")
+        self._sock_path = _posix_path(event_name, ".sock") if event_name is not None else None
+        self._lock_fd: Optional[int] = None
+        self._server: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+
+    def acquire(self) -> bool:
+        import fcntl
+
+        fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self._lock_fd = fd
+        if self._sock_path is None:
+            return True
+        # We hold the lock, so any socket file left here is a dead overlay's.
+        try:
+            os.unlink(self._sock_path)
+        except FileNotFoundError:
+            pass
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            server.bind(self._sock_path)
+            os.chmod(self._sock_path, 0o600)
+            server.listen(4)
+        except OSError:
+            server.close()
+            self.release()
+            raise
+        self._server = server
+        return True
+
+    def signal_show(self) -> bool:
+        if self._sock_path is None:
+            return False
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(2.0)
+        try:
+            # The connection IS the signal: the listener acts on accept and
+            # closes at once, so nothing is sent (a send could race that close).
+            client.connect(self._sock_path)
+            return True
+        except OSError:
+            return False
+        finally:
+            client.close()
+
+    def listen(self, on_show: Callable[[], None]) -> None:
+        if self._server is None:
+            raise RuntimeError("listen() needs acquire() first")
+        server = self._server
+
+        def _loop() -> None:
+            while not self._stop.is_set():
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return  # closed by release()
+                conn.close()
+                if self._stop.is_set():
+                    return
+                on_show()
+
+        self._thread = threading.Thread(target=_loop, name="overlay-show-listener", daemon=True)
+        self._thread.start()
+
+    def release(self) -> None:
+        self._stop.set()
+        if self._server is not None:
+            try:
+                self._server.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._server.close()
+            self._server = None
+            if self._thread is not None:
+                self._thread.join(2.0)
+            if self._sock_path is not None:
+                try:
+                    os.unlink(self._sock_path)
+                except FileNotFoundError:
+                    pass
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)  # closing the descriptor drops the flock
+            self._lock_fd = None
+
+
+SingleInstance = _WindowsSingleInstance if sys.platform == "win32" else _PosixSingleInstance
 
 
 INTERVIEW_MUTEX_ENV = "APP_INTERVIEW_MUTEX_NAME"

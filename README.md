@@ -4,7 +4,7 @@
 the right follow-up question during it, and synthesis into one opportunity
 solution tree after it.</p>
 
-<p align="center">Free and open source (MIT). Windows. English and Hebrew.</p>
+<p align="center">Free and open source (MIT). Windows and macOS. English and Hebrew.</p>
 
 <p align="center"><img src="docs/images/overlay.gif" alt="During the call, the coach suggests a follow-up question" width="100%"></p>
 
@@ -60,6 +60,23 @@ py -3.12 -m venv .venv
 
 `setup` checks the install and adds a desktop and Start-menu icon that opens
 the overlay.
+
+**On a Mac** (macOS, Python 3.12 from python.org, or Homebrew's with
+`python-tk@3.12`):
+
+```
+git clone https://github.com/Odiph/product-discovery-agent ~/pda
+cd ~/pda
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m app setup
+```
+
+Use `.venv/bin/python` wherever this page says `.venv\Scripts\python.exe`, and
+double-click `start-overlay.command` to open the overlay. To record the other
+side of the call, macOS needs the free BlackHole audio driver and a one-time
+Multi-Output Device: [the guide's macOS section](docs/GUIDE.md#macos) has the
+three steps.
 
 **After updating** (`git pull`), run
 `.venv\Scripts\python.exe -m pip install -r requirements.txt` again: a new

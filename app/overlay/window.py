@@ -14,6 +14,7 @@ import time
 import tkinter as tk
 from typing import Any, Callable, Optional, Sequence
 
+from app.config import VENV_PYTHON
 from app.device_words import DEVICE_WRAP_PX
 from app.overlay.floater_model import (
     COACH_BLINK_S,
@@ -666,7 +667,7 @@ class OverlayWindow:
         )
         if not self._projects:
             self._label(
-                self._body, "No projects yet -- run `.venv\\Scripts\\python -m app author --project <name>`",
+                self._body, f"No projects yet -- run `{VENV_PYTHON} -m app author --project <name>`",
                 font=self._f(FONT_LABEL), fg=FG_DIM, wraplength=self._px(RECORDING_WIDTH),
             ).pack(fill="x", padx=PAD, pady=(0, PAD))
         for path in self._projects:

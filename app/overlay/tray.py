@@ -44,6 +44,14 @@ class Tray:
     def start(self) -> None:
         backend = self._backend
         if backend is None:
+            import sys
+
+            if sys.platform == "darwin":
+                # pystray's macOS backend must own the main thread, which Tk
+                # already does; `run_detached` there can take the process down
+                # rather than raise. The overlay runs without a tray instead
+                # (Escape quits), which `__main__` already handles.
+                raise RuntimeError("the tray icon is not supported on macOS yet")
             import pystray as backend  # imported here: Windows desktop only
 
         image = None

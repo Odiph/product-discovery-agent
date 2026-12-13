@@ -13,7 +13,15 @@ ctranslate2==4.8.4
 assemblyai==0.64.32
 websockets==17.4
 
-PyAudioWPatch==0.2.12.8
+PyAudioWPatch==0.2.12.8; sys_platform == "win32"
+
+# macOS (2026-12-13): PyAudioWPatch is Windows-only (WASAPI). On a Mac the
+# capture backend is sounddevice (PortAudio, CoreAudio host API; its macOS
+# wheels bundle PortAudio). PyPI-resident, MIT,
+# github.com/spatialaudio/python-sounddevice. It depends on cffi, which is
+# not pinned separately (gate three). The call side is recorded from a
+# virtual loopback device such as BlackHole: see docs/GUIDE.md.
+sounddevice==0.5.6; sys_platform == "darwin"
 
 # Phase 3 (03-01-PLAN.md Task 1, approved): the live view. Legitimacy verified
 # against PyPI + each source repo at the blocking human checkpoint -- fastapi
@@ -92,5 +100,5 @@ pystray==0.19.5
 # COM bridge, 1.5.0 released 2026-11-09). pip-audit clean 2026-11-30. psutil
 # (BSD-3-Clause, github.com/giampaolo/psutil) arrives as pycaw's own declared
 # dependency and is not pinned separately (gate three). Pinned exactly.
-pycaw==20260927
-comtypes==1.5.0
+pycaw==20260927; sys_platform == "win32"
+comtypes==1.5.0; sys_platform == "win32"

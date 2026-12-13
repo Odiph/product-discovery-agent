@@ -133,10 +133,13 @@ read-only and never returns quotes, transcripts, audio or interviewee names. See
 
 ## Setup (first run on a new machine)
 
-Windows only, and not by accident: `PyAudioWPatch` ships `win_amd64` wheels
-only, and WASAPI loopback captures the **host** machine's default render
-endpoint. There is deliberately no devcontainer — a container cannot record
-this. Python 3.12+ with the `py` launcher (a standard python.org install).
+Windows 10/11 or macOS. There is deliberately no devcontainer — a container
+cannot record the host's sound. macOS has its own steps: see
+[macOS](#macos) below, then come back for the `.env`.
+
+On Windows: `PyAudioWPatch` ships `win_amd64` wheels only, and WASAPI loopback
+captures the **host** machine's default render endpoint. Python 3.12+ with the
+`py` launcher (a standard python.org install).
 
 ```
 py -3 -m venv .venv
@@ -172,6 +175,54 @@ dies where it stands, `session.json` never gets its `closed_at`, and the
 transcript keeps whatever partial tail was mid-write. Or
 double-click `start-overlay.bat` or `open-console.bat`; both are
 workspace-relative and run from wherever the repository is checked out.
+
+### macOS
+
+Python 3.12 from python.org, or Homebrew's `python@3.12` **plus**
+`python-tk@3.12` (Homebrew's Python has no Tk, and the overlay is a Tk window;
+`setup` checks for it). Apple silicon and Intel both work.
+
+```
+git clone https://github.com/Odiph/product-discovery-agent ~/pda
+cd ~/pda
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m app setup
+```
+
+Wherever this guide says `.venv\Scripts\python.exe`, use `.venv/bin/python`.
+Open the overlay by double-clicking `start-overlay.command` in Finder (drag it
+to the Dock to keep it handy); its Terminal window is the live log. There is
+no tray icon on macOS yet: Escape quits the overlay instead of hiding it.
+
+**The microphone.** The first recording asks for microphone access for the
+app you started it from (Terminal, iTerm, VS Code...). Allow it: without it
+macOS hands the program silence, not an error. To change it later: System
+Settings → Privacy & Security → Microphone.
+
+**The call's sound needs a virtual audio device.** Windows can record whatever
+the speakers play; macOS cannot, so the call is routed through
+[BlackHole](https://github.com/ExistentialAudio/BlackHole) (free) once:
+
+1. Install BlackHole 2ch (`brew install blackhole-2ch`, or the installer from
+   its site) and restart the call app.
+2. Open **Audio MIDI Setup**, click **+** → **Create Multi-Output Device**, and
+   tick your headphones or speakers **and** BlackHole 2ch. Put your headphones
+   first and make them the clock source ("Primary Device").
+3. In the call app (Zoom, Meet, Teams...), set the **speaker / output** to that
+   Multi-Output Device. Leave its **microphone** on your real microphone.
+
+You hear the call as before, and the interviewee side records it from
+BlackHole, which this program picks automatically (it shows as the call
+device in `precheck` and on the overlay). A different virtual device works too
+(Rogue Amoeba's Loopback, for one): set `PDA_CALL_DEVICE` in `.env` to part of
+its name. Run `precheck` once after setting it up: if the interviewee row
+stays silent while the call plays, the call app's output is not on the
+Multi-Output Device.
+
+Following device changes mid-call (a headset connecting, a new default
+output) is Windows-only for now; on macOS the devices chosen at the start are
+kept for the whole interview.
 
 ## Before a call (9:58 for a 10:00 call)
 

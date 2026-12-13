@@ -38,6 +38,17 @@ def add_parser(subparsers) -> None:
                         help="do not add the Desktop and Start-menu icons for the overlay (Windows)")
 
 
+def _tk_check() -> Check:
+    """macOS: Homebrew's Python ships without Tk, and the overlay is a Tk window."""
+    try:
+        import tkinter  # noqa: F401
+        ok = True
+    except ImportError:
+        ok = False
+    return Check("Tk for the overlay window", ok,
+                 "brew install python-tk@3.12 (or use Python from python.org), then recreate the venv")
+
+
 def checks(env: Mapping[str, str], *, python: "tuple[int, int]", in_venv: bool, seeded: bool,
            shipped: bool = True) -> "tuple[Check, ...]":
     """`shipped` is whether this checkout carries the mock interviews; the
@@ -48,7 +59,10 @@ def checks(env: Mapping[str, str], *, python: "tuple[int, int]", in_venv: bool, 
         Check(f"Python {python[0]}.{python[1]}", tuple(python) >= MIN_PYTHON,
               f"install Python {wanted} or newer"),
         Check("Inside the project's venv", in_venv,
-              "py -3 -m venv .venv, then .venv\\Scripts\\python.exe -m pip install -r requirements.txt (docs/GUIDE.md, Setup)"),
+              ("py -3 -m venv .venv, then .venv\\Scripts\\python.exe -m pip install -r requirements.txt"
+               if os.name == "nt" else
+               "python3.12 -m venv .venv, then .venv/bin/python -m pip install -r requirements.txt")
+              + " (docs/GUIDE.md, Setup)"),
         Check("Model access: ANTHROPIC_API_KEY (or COACH_BASE_URL)", has_model,
               "add ANTHROPIC_API_KEY to .env (see .env.example) to extract and judge your own interviews"
               + ("; the demo needs no key" if shipped else "")),
@@ -56,6 +70,8 @@ def checks(env: Mapping[str, str], *, python: "tuple[int, int]", in_venv: bool, 
               "add SONIOX_API_KEY to .env for recordings; transcripts"
               + (" and the demo need none" if shipped else " need none")),
     )
+    if sys.platform == "darwin":
+        base += (_tk_check(),)
     if not shipped:
         return base
     return (*base, Check(f"Mock interviews loaded (projects/{DEMO_PROJECT})", seeded, "python -m app demo --yes"))
@@ -68,9 +84,9 @@ def render(results: "tuple[Check, ...]", *, shipped: bool = True) -> "list[str]"
     if not shipped:
         return ["First-run check:", *lines, "", f"Start your own project: {own}"]
     seeded = results[-1].ok
-    first = (f".venv\\Scripts\\python -m app hub --project {DEMO_PROJECT} (the mock interviews are loaded; or "
-             f".venv\\Scripts\\python -m app missed --project {DEMO_PROJECT} --group model)" if seeded else
-             ".venv\\Scripts\\python -m app demo --yes (12 mock interviews, already processed: no API call, no key)")
+    first = (f"{config_mod.VENV_PYTHON} -m app hub --project {DEMO_PROJECT} (the mock interviews are loaded; or "
+             f"{config_mod.VENV_PYTHON} -m app missed --project {DEMO_PROJECT} --group model)" if seeded else
+             f"{config_mod.VENV_PYTHON} -m app demo --yes (12 mock interviews, already processed: no API call, no key)")
     return ["First-run check:", *lines, "", "Try it on the mock interviews:", f"  1. {first}",
             f"  2. Or start your own: {own}"]
 
@@ -113,4 +129,9 @@ def run(
             for lnk in created:
                 print(f"Created: {lnk}")
             print("Remove them with: python -m app shortcut --remove")
+    if sys.platform == "darwin":
+        print("")
+        print(f"To open the overlay, double-click {root / 'start-overlay.command'} in Finder")
+        print("(drag it to the Dock to keep it handy). The call's sound is recorded from")
+        print("BlackHole: see docs/GUIDE.md, \"macOS\".")
     return 0

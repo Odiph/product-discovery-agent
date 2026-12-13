@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-import pyaudiowpatch as pyaudio
+from app.capture.pa_compat import pyaudio  # PyAudioWPatch on Windows, sounddevice on macOS
 
 from app import config as config_mod
 from app import project_meta
@@ -2282,21 +2282,20 @@ def run_start(args: argparse.Namespace) -> int:
     """One interview at a time in this Windows logon, however it was started: two
     PyAudio instances is an uncatchable access violation that destroys the
     first session. Claimed before anything is opened, released on the way out."""
-    claim = None
-    if os.name == "nt":
-        from app.overlay import single_instance
+    from app.overlay import single_instance
 
-        claim = single_instance.claim_interview()
-        if claim is None:
-            print(
-                "ERROR: another interview is already recording. Stop it "
-                "first: two recordings at once crash both. If no overlay or "
-                "console shows a recording, an old one may be stuck: close its "
-                "console window, or end the python.exe running `app start` in "
-                "Task Manager.",
-                file=sys.stderr,
-            )
-            return 1
+    claim = single_instance.claim_interview()
+    if claim is None:
+        where = ("end the python.exe running `app start` in Task Manager" if os.name == "nt"
+                 else "end the python process running `app start` in Activity Monitor")
+        print(
+            "ERROR: another interview is already recording. Stop it "
+            "first: two recordings at once crash both. If no overlay or "
+            "console shows a recording, an old one may be stuck: close its "
+            f"console window, or {where}.",
+            file=sys.stderr,
+        )
+        return 1
     try:
         return _run_start_claimed(args)
     finally:

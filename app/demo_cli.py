@@ -111,7 +111,7 @@ def _show(target: Path, open_hub: "Callable[[str], int]", *, open_: bool) -> int
     port = config_mod.load_config().hub_port
     # The venv's python, never a bare `python` (2026-11-28): a system
     # interpreter has none of this project's packages.
-    print(f"See it in the hub: .venv\\Scripts\\python -m app hub --project {DEMO_PROJECT} "
+    print(f"See it in the hub: {config_mod.VENV_PYTHON} -m app hub --project {DEMO_PROJECT} "
           f"(it serves http://127.0.0.1:{port}/)")
     return 0
 
