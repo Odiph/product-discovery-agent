@@ -47,7 +47,10 @@ The hub marks what each interview changed on the tree: ▲ stronger, ▼ weaker,
 
 <h2><img src="docs/images/arcade/h-install.svg" alt="Install" width="100%"></h2>
 
-Windows 10 or 11, with **Python 3.12** (newer versions are untested; get it
+It runs on Windows and macOS. They are not identical yet: the table after
+the two installs lists what differs on a Mac.
+
+**Windows** 10 or 11, with **Python 3.12** (newer versions are untested; get it
 from python.org).
 
 ```
@@ -61,9 +64,9 @@ py -3.12 -m venv .venv
 `setup` checks the install and adds a desktop and Start-menu icon that opens
 the overlay.
 
-**On a Mac** (experimental: the microphone and a virtual call device are
-tested, a full recorded interview and BlackHole itself not yet; macOS, Python
-3.12 from python.org, or Homebrew's with `python-tk@3.12`):
+**macOS** (experimental: the microphone and a virtual call device are
+tested, a full recorded interview and BlackHole itself not yet), with Python
+3.12 from python.org, or Homebrew's with `python-tk@3.12`:
 
 ```
 git clone https://github.com/Odiph/product-discovery-agent ~/pda
@@ -73,19 +76,29 @@ python3.12 -m venv .venv
 .venv/bin/python -m app setup
 ```
 
-Use `.venv/bin/python` wherever this page says `.venv\Scripts\python.exe`, and
-double-click `start-overlay.command` to open the overlay. To record the other
-side of the call, macOS needs the free BlackHole audio driver and a one-time
-Multi-Output Device: [the guide's macOS section](docs/GUIDE.md#macos) has the
-three steps.
+`setup` checks the install, Tk included, and points you to
+`start-overlay.command`.
+
+**What differs on a Mac**
+
+| | Windows | macOS |
+|---|---|---|
+| Commands | `.venv\Scripts\python.exe -m app <command>` | `.venv/bin/python -m app <command>` |
+| Opening the overlay | the desktop or Start-menu icon `setup` adds, or `start-overlay.bat` | double-click `start-overlay.command` in Finder (drag it to the Dock); its Terminal window is the log |
+| Between calls | the overlay waits in the tray | no tray icon yet: Escape quits the overlay |
+| The other side of the call | recorded from what your speakers play, nothing to set up | needs the free BlackHole audio driver and a one-time Multi-Output Device: three steps in [the guide's macOS section](docs/GUIDE.md#macos) |
+| Microphone | works as is | the first recording asks permission for the app you started it from; refused, it records silence, not an error |
+| Claude Code plugin | yes | not yet: the plugin starts its server from the Windows `.venv\Scripts` path |
 
 **After updating** (`git pull`), run
-`.venv\Scripts\python.exe -m pip install -r requirements.txt` again: a new
+`.venv\Scripts\python.exe -m pip install -r requirements.txt` again
+(`.venv/bin/python -m pip install -r requirements.txt` on a Mac): a new
 version can need a new package (the tray icon does).
 
 <h2><img src="docs/images/arcade/h-use.svg" alt="Use it" width="100%"></h2>
 
-Run each command as `.venv\Scripts\python.exe -m app <command>`.
+Run each command as `.venv\Scripts\python.exe -m app <command>`
+(`.venv/bin/python -m app <command>` on a Mac).
 
 Try it first on mock data: `demo --yes` loads 12 invented interviews for
 Shmuber Eats, a fictional grocery delivery app, already processed. It needs no
@@ -102,7 +115,8 @@ what to ask next time.
 4. Double-click the **Product Discovery Agent** desktop icon `setup` adds (it
    opens with a short loading banner, no console window), pick a project, and
    record. `start-overlay.bat` does the same with a visible console. The
-   overlay stays in the Windows tray between calls. While recording, `▁`
+   overlay stays in the Windows tray between calls. On a Mac, double-click
+   `start-overlay.command`; there is no tray, so Escape quits. While recording, `▁`
    folds it into a small pill that shows the timer and one health light.
 5. Afterwards: `extract --all --yes` pulls the claims,
    `synthesize --yes` rebuilds the tree (run it without `--yes` first to see the cost;
@@ -151,7 +165,9 @@ The guide has the measured per-interview cost of each coach model
 
 The `discovery` plugin lets Claude Code, in your product's own repository,
 answer questions from the interviews with citations, draft hypotheses and
-interview questions, and rebuild the tree.
+interview questions, and rebuild the tree. Windows only for now: on a Mac
+its server would not start, because it is launched from the Windows
+`.venv\Scripts` path.
 
 ```
 setx DISCOVERY_COPILOT_HOME "C:\src\pda"
