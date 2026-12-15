@@ -180,8 +180,9 @@ workspace-relative and run from wherever the repository is checked out.
 
 **Experimental.** Tested on an Apple-silicon Mac: install, the demo, the
 overlay, and live capture from the microphone and from a virtual call device.
-Not yet tested: a full recorded interview with transcription, BlackHole
-itself, and Intel Macs. Report what you find in an issue.
+A first practice call through BlackHole, transcribed on both sides, worked on
+a MacBook Pro. Not yet tested: a full interview with the coach on, and Intel
+Macs. Report what you find in an issue.
 
 Python 3.12 from python.org, or Homebrew's `python@3.12` **plus**
 `python-tk@3.12` (Homebrew's Python has no Tk, and the overlay is a Tk window;
@@ -212,10 +213,20 @@ the speakers play; macOS cannot, so the call is routed through
 1. Install BlackHole 2ch (`brew install blackhole-2ch`, or the installer from
    its site) and restart the call app.
 2. Open **Audio MIDI Setup**, click **+** → **Create Multi-Output Device**, and
-   tick your headphones or speakers **and** BlackHole 2ch. Put your headphones
-   first and make them the clock source ("Primary Device").
-3. In the call app (Zoom, Meet, Teams...), set the **speaker / output** to that
-   Multi-Output Device. Leave its **microphone** on your real microphone.
+   tick your **headphones** and BlackHole 2ch. Put your headphones first and
+   make them the clock source ("Primary Device").
+3. **Quit and reopen the call app**, so it sees the new device, then set its
+   **speaker / output** to that Multi-Output Device. Leave its **microphone**
+   on your real microphone.
+
+**Wear headphones, not the Mac's speakers.** If the call plays out loud, your
+microphone hears the interviewee too, and their words land on your side of the
+transcript as well. On the first Mac test call this happened to 40% of the
+interviewer's lines. It matters more than a messy transcript: the survey
+tracker listens to your side, so the interviewee's words can tick off a
+question you never asked. The session's `transcript.md` warns about it
+afterwards ("The two tracks appear to be hearing each other", above the
+transcript); headphones prevent it.
 
 You hear the call as before, and the interviewee side records it from
 BlackHole, which this program picks automatically (it shows as the call

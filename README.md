@@ -20,7 +20,9 @@ one comes with a question to ask.
 **LEVEL 2 · During the call.** A small window sits on top of your video call. It shows
 the next question in your guide and, when the interviewee says something worth
 digging into, the follow-up to ask. A second pass drops any suggestion that
-leads, pitches, or fishes for compliments (the Mom Test rules). You can skip a
+leads, pitches, or fishes for compliments (the Mom Test rules). Those
+interviewing rules are built into the coach, so you don't need to add
+interviewing guides yourself: what you add is about your product. You can skip a
 guide question that already got answered, and hide, mute or turn off the coach
 at any point; all of it shows up in the reports afterwards. What is said while the
 coach is off never goes to the AI model during the call, not even after you turn
