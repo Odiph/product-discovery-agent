@@ -86,6 +86,7 @@ from pydantic import ValidationError
 from app.coach import interview_summary as summary_mod
 from app.coach import ost as ost_mod
 from app.coach import prep_load
+from app.session import call_kind
 from app.coach.context import (
     BRIEF_FILENAME, SURVEY_FILENAME, ContextItem, ContextValidationError, SurveyItem, load_survey,
 )
@@ -261,7 +262,8 @@ def _session_ids_at(sessions_root: Path) -> "tuple[str, ...]":
     error: a node authored before any call has none."""
     if not sessions_root.is_dir():
         return ()
-    return tuple(sorted(entry.name for entry in sessions_root.iterdir() if entry.is_dir()))
+    # A transcript-only call (2026-12-07) is not an interview the criterion followed.
+    return tuple(sorted(call_kind.interview_ids(sessions_root)))
 
 
 def _stored_boundary(entry: Any) -> "Optional[list[str]]":

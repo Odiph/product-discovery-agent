@@ -65,6 +65,9 @@ class SupervisorConfig:
     idle_threshold_s: float = 5.0
     lag_queue_fraction: float = 0.5
     device_poll_interval_s: float = 2.0
+    # `dropped` events: the first at once, then at most one per interval while
+    # the count keeps rising (2026-12-17: 18 000 of them in one transcript).
+    drop_event_interval_s: float = 10.0
 
 
 class StreamSupervisor:
@@ -96,6 +99,8 @@ class StreamSupervisor:
         self._idle = False
         self._lagging = False
         self._last_dropped = 0
+        self._last_drop_event_at: Optional[float] = None
+        self._clock = time.monotonic
         self._last_device_check = 0.0
         self._last_failed_identity: Optional[str] = None
         self._on_dead = on_dead
@@ -148,6 +153,15 @@ class StreamSupervisor:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
+        # Drops inside the last throttle interval are not lost from the record:
+        # the final total is written once, if it moved since the last event.
+        # Never raises: `stop` runs in line during shutdown.
+        dropped = getattr(getattr(self._capture, "health", None), "dropped_frame_count", None)
+        if isinstance(dropped, int) and dropped > self._last_dropped:
+            self._last_dropped = dropped
+            self._store.append_event(
+                event=EVENT_DROPPED, speaker=self._speaker, detail={"total_dropped": dropped},
+            )
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -228,6 +242,11 @@ class StreamSupervisor:
     def _check_drops(self) -> None:
         health = self._capture.health
         if health.dropped_frame_count > self._last_dropped:
+            now = self._clock()
+            last = self._last_drop_event_at
+            if last is not None and now - last < self._config.drop_event_interval_s:
+                return
+            self._last_drop_event_at = now
             self._last_dropped = health.dropped_frame_count
             self._store.append_event(
                 event=EVENT_DROPPED, speaker=self._speaker,

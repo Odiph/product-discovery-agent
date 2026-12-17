@@ -176,15 +176,22 @@ class RecentLevel:
         while self._frames and self._frames[0][0] < cutoff:
             self._frames.popleft()
 
-    def peak_dbfs(self, *, at_s: float) -> "Optional[float]":
+    def peak_dbfs(self, *, at_s: float, within_s: "Optional[float]" = None) -> "Optional[float]":
         """The loudest frame still inside the window, or `None` when nothing
         is -- which means "not measured", never "quiet". Callers are required
         to tell those apart; `app/session/feed_watch.py` fails closed on
-        `None` precisely so a stalled pusher cannot read as silence."""
+        `None` precisely so a stalled pusher cannot read as silence.
+
+        `within_s` looks only at the last `within_s` seconds (the overlay's
+        meters, UX redesign phase 2) without trimming the long window."""
         self._trim(at_s)
-        if not self._frames:
+        frames = self._frames
+        if within_s is not None:
+            cutoff = at_s - within_s
+            frames = [frame for frame in frames if frame[0] >= cutoff]
+        if not frames:
             return None
-        rms = max(rms for _, rms in self._frames)
+        rms = max(rms for _, rms in frames)
         if rms <= 0.0:
             return SILENCE_FLOOR_DBFS
         return max(SILENCE_FLOOR_DBFS, 20.0 * float(np.log10(rms / FULL_SCALE)))

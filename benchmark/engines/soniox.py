@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
 import time
 import dataclasses
 from dataclasses import dataclass
@@ -481,6 +482,15 @@ class _SonioxStreamingSession:
         # the audio clock is the defect fixed 2026-08-10.
         self._audio_position_s = 0.0
         self._finished = False
+        # True once `close` has begun: a finish after that is the one asked for.
+        self._closing = False
+        # A dead line found while a poll had already decoded words: those are
+        # returned first, and this is raised by the next call.
+        self._pending_error: Optional[BaseException] = None
+        # Whether the server has sent anything since the session opened. The
+        # worker trusts a REOPENED session only once it has (a half-dead path
+        # still takes sends into the kernel buffer for a while).
+        self.heard_from_server = False
         self._segmenter: Optional[DiarizedSegmenter] = (
             DiarizedSegmenter(
                 gap_s=config.turn_gap_s,
@@ -499,6 +509,12 @@ class _SonioxStreamingSession:
         return time.monotonic() - origin
 
     def send_audio(self, pcm16: bytes) -> None:
+        self._raise_pending()
+        if self._finished and not self._closing:
+            # The server ended a session nobody asked to end. Returning
+            # quietly here is how a live call went on "recording" with
+            # nothing transcribed (2026-12-17): raise, so the worker reopens.
+            raise SonioxServerError("the session was ended by the server")
         if self._finished or not pcm16:
             return
         if self._audio_clock_origin is None:
@@ -516,6 +532,7 @@ class _SonioxStreamingSession:
         rest are non-blocking) so a poll after a burst of vendor activity
         returns everything at once rather than trickling it out one call at a
         time."""
+        self._raise_pending()
         if self._finished:
             return ()
         segments: list[Segment] = []
@@ -525,9 +542,16 @@ class _SonioxStreamingSession:
                 message = self._ws.recv(timeout=timeout)
             except TimeoutError:
                 break
-            except ConnectionClosed:
+            except ConnectionClosed as exc:
+                # Never asked for (`close` does its own reads): a dead line,
+                # not an ending. Raised so the worker reopens the session --
+                # after the words already decoded in this drain are handed over.
                 self._finished = True
+                if not segments:
+                    raise
+                self._pending_error = exc
                 break
+            self.heard_from_server = True
             segments.extend(self._handle_message(message))
             if self._finished:
                 break
@@ -540,6 +564,7 @@ class _SonioxStreamingSession:
         """Sends the end-of-audio signal, drains the tail, and closes the
         socket. Safe to call more than once."""
         segments: list[Segment] = []
+        self._closing = True
         if not self._finished:
             try:
                 self._ws.send("")
@@ -562,6 +587,37 @@ class _SonioxStreamingSession:
         except Exception:  # noqa: BLE001 -- best-effort close, session already ending
             pass
         return tuple(segments)
+
+    def _raise_pending(self) -> None:
+        error, self._pending_error = self._pending_error, None
+        if error is not None:
+            raise error
+
+    def salvage(self) -> tuple[Segment, ...]:
+        """What a BROKEN session still holds, without touching the network:
+        a diarized turn waits for the next gap before it is released, and a
+        dead line would otherwise take it down with the socket."""
+        if self._segmenter is None:
+            return ()
+        return tuple(self._segmenter.flush(ready_wall_s=self._ready_wall_s()))
+
+    def abort(self) -> None:
+        """Cuts the socket from ANOTHER thread. A send blocked in a dead
+        network path has no timeout of its own (the keepalive ping waits
+        behind the same lock); this makes it return with an error at once.
+        Called by the worker's watchdog; safe to call more than once."""
+        self._closing = True
+        # `shutdown` first: on Linux and macOS a `close` from another thread
+        # does not wake a thread blocked in `send`; a shutdown does. Windows
+        # is freed by either (proven on a real socket).
+        try:
+            self._ws.socket.shutdown(socket.SHUT_RDWR)
+        except Exception:  # noqa: BLE001 -- already closed, or not a real socket
+            pass
+        try:
+            self._ws.close_socket()
+        except Exception:  # noqa: BLE001 -- the session is being thrown away
+            pass
 
     def _handle_message(self, message) -> list[Segment]:
         response = json.loads(message)

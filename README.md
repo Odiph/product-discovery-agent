@@ -30,9 +30,18 @@ it back on (commands you run afterwards, such as `extract`, read the whole
 transcript), and you step through the guide by hand: mark a
 question asked, or skip it if it got answered anyway. After you turn it back
 on, you can still mark the question on screen asked, until that question moves
-on (the coach ticks a question, or you skip or mark one). **record only** in the
-project list starts a call that way from its first second. Speech still goes to
-the transcription service with the coach off.
+on (the coach ticks a question, or you skip or mark one). Speech still goes to
+the transcription service with the coach off. On the **NEW CALL** picker, the
+**Just transcript** switch records a call that is not an interview (sales,
+partner) with no coach, keeps it out of the research results, and lets Claude
+Code read it through MCP `get_transcript`.
+The panel shows whether both sides are heard (a **You** and a **Them** meter and
+one word, **● live**, or the problem in plain words with what to do), and the last
+lines of the transcript, so you never need a browser tab open during the call. On
+a call that is not an interview, **★ Mark this moment** bookmarks a moment for
+later. From the panel's **⋯** menu, **Share the call's tab ›** lets you share the
+Meet or Zoom tab so the call keeps a still of it whenever the picture changes, for
+Claude Code to look at later.
 
 **LEVEL 3 · After the call.** Each interview becomes short claims, each tied to the
 moment it was said. Across interviews they build one opportunity solution tree
@@ -115,9 +124,13 @@ what to ask next time.
    it wrong.
 3. `precheck`: confirm both sides of the call have sound.
 4. Double-click the **Product Discovery Agent** desktop icon `setup` adds (it
-   opens with a short loading banner, no console window), pick a project, and
-   record. `start-overlay.bat` does the same with a visible console. The
-   overlay stays in the Windows tray between calls. On a Mac, double-click
+   opens with a short loading banner, no console window), click **NEW CALL**,
+   pick a project (or **+ New project**), and hold **● HOLD TO START** until the
+   bar fills; stop by holding **■ HOLD TO STOP**. The call-done card that follows
+   can file the call under another project and copy a `/discovery:debrief`
+   command for Claude Code, which writes the call's transcript, takeaways and a
+   follow-up message. `start-overlay.bat` does the same with a visible console.
+   The overlay stays in the Windows tray between calls. On a Mac, double-click
    `start-overlay.command`; there is no tray, so Escape quits. While recording, `▁`
    folds it into a small pill that shows the timer and one health light.
 5. Afterwards: `extract --all --yes` pulls the claims,

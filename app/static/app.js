@@ -23,6 +23,7 @@ import {
   MESSAGE_TYPE_SERVER_STATUS,
   MESSAGE_TYPE_SUGGESTION,
   MESSAGE_TYPE_SURVEY,
+  MESSAGE_TYPE_LEVELS,
   STATUS_HEALTHY,
   STATUS_DEGRADED,
   FAILED_SIDE_COACH,
@@ -490,6 +491,8 @@ import {
       renderSuggestion(message);
     } else if (message.type === MESSAGE_TYPE_SURVEY) {
       renderSurvey(message);
+    } else if (message.type === MESSAGE_TYPE_LEVELS) {
+      // levels: the overlay's meters; the phone has none.
     }
   }
 

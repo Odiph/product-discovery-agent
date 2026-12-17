@@ -60,6 +60,7 @@ from app.control import (
     ControlChannel,
     MicrophoneState,
     MicrophoneToggle,
+    marks_state_line,
 )
 from app.capture.device_follow_wiring import (
     PendingEvents,
@@ -115,9 +116,11 @@ from app import synthesis_next
 from app.session import evidence as evidence_mod
 from app.session import fact_visibility
 from app.session import forget as forget_mod
+from app.session.frames import FrameStore, session_started_at
 from app.session.audio_writer import AudioWriter
 from app.session.participant import PARTICIPANT_KEY, normalize_participant
 from app.session.reader import MalformedRecordError, list_session_ids, read_session
+from app.session import call_kind
 from app.session.render import write_rendered_transcript
 from app.session.feed_watch import FeedWatch, FeedWatchConfig
 from app.session.store import SegmentRecord, SessionStore, create_session_dir
@@ -133,7 +136,7 @@ from app.web import author as web_author
 from app.web import console as web_console
 from app.web import review as web_review
 from app.web import server as web_server
-from app.web.hub import ConnectionHub, survey_payload
+from app.web.hub import LEVELS_INTERVAL_S, LEVELS_WINDOW_S, ConnectionHub, survey_payload
 from app.coach.controls import make_control_handlers
 from app.coach.hand_mark import HandMarkWindow
 from app.coach.skips import SkipLedger
@@ -328,6 +331,44 @@ async def _status_poll_loop(
         status = derive_status(healths, coach_unhealthy=coach_unhealthy)
         if board.observe(status):
             await hub.broadcast_status(status)
+        await asyncio.sleep(interval_s)
+
+
+def _mark_handler(store: "SessionStore", emit: "Callable[[str], None]") -> "Callable[[], None]":
+    """The control channel's `mark` (UX redesign phase 2): one marked moment
+    in `marks.jsonl`, then the count reported back on stdout. A failed write
+    is logged and reports nothing -- the overlay's count stays honest and
+    the recording carries on."""
+    def _mark() -> None:
+        try:
+            count = store.append_mark()
+        except OSError as exc:
+            logger.warning("could not save a marked moment error_type=%s", type(exc).__name__)
+            return
+        emit(marks_state_line(count))
+
+    return _mark
+
+
+async def _levels_tick(pairs: "list[StreamPair]", hub: ConnectionHub) -> None:
+    """One `levels` reading (UX redesign phase 2): each pair's loudest audio
+    in the last `LEVELS_WINDOW_S`, from the probe its capture stream already
+    keeps. Nothing is sent while nobody is connected. `pair.capture` is read
+    fresh each time: the device follower replaces it on a switch."""
+    if hub.connection_count == 0:
+        return
+    levels = {pair.speaker: pair.capture.recent_peak_dbfs(within_s=LEVELS_WINDOW_S) for pair in pairs}
+    await hub.broadcast_levels(levels)
+
+
+async def _levels_loop(pairs: "list[StreamPair]", hub: ConnectionHub, interval_s: float) -> None:
+    """Sends `levels` every `interval_s` until cancelled. A failed reading is
+    logged and the loop carries on: a meter must never end a recording."""
+    while True:
+        try:
+            await _levels_tick(pairs, hub)
+        except Exception as exc:  # noqa: BLE001 -- a meter must never end a recording
+            logger.debug("levels tick failed error_type=%s", type(exc).__name__)
         await asyncio.sleep(interval_s)
 
 
@@ -760,6 +801,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     start.add_argument(
+        "--transcript-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Mark this call transcript-only (a sales or partner call, say): no coach, "
+            "kept out of extract, coverage, prep, synthesis and the hub; read it with "
+            "the MCP tool get_transcript. Requires --no-coach."
+        ),
+    )
+    start.add_argument(
         "--stop-when-overlay-exits",
         action="store_true",
         default=False,
@@ -985,6 +1036,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     forget.add_argument("session", help="Session id (the directory name under sessions/); not a path")
     forget.add_argument("--yes", action="store_true", help="delete; without it nothing is touched")
     _add_project_argument(forget)
+
+    move_call = subparsers.add_parser(
+        "move-call",
+        help=("Move one recorded call to another project (refused for a call still recording "
+              "or one already reviewed)"),
+    )
+    move_call.add_argument("session", help="Session id (the directory name under sessions/); not a path")
+    move_call.add_argument("--to", required=True, help="The project to file it under, e.g. acme or acme/onboarding")
+    _add_project_argument(move_call)
 
     coverage_cli.add_parser(subparsers, _add_project_argument)
     evidence_cli.add_parsers(subparsers, _add_project_argument)
@@ -1289,9 +1349,10 @@ def _previous_session_started_at(sessions_root: Path) -> Optional[datetime]:
     if not sessions_root.is_dir():
         return None
     latest: Optional[datetime] = None
-    for entry in sessions_root.iterdir():
+    # The previous INTERVIEW: a transcript-only call (2026-12-07) runs no brief.
+    for entry in (sessions_root / name for name in call_kind.interview_ids(sessions_root)):
         metadata_path = entry / "session.json"
-        if not entry.is_dir() or not metadata_path.is_file():
+        if not metadata_path.is_file():
             continue
         try:
             data = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -1322,7 +1383,25 @@ def _warn_if_context_stale(context_dir: Path, previous_started_at: Optional[date
             )
 
 
+def _transcript_only_refusal(args: argparse.Namespace) -> "Optional[str]":
+    """A transcript-only call (2026-12-07) has no coach of any kind, so it
+    must be asked for with `--no-coach` and with nothing that starts one."""
+    if not getattr(args, "transcript_only", False):
+        return None
+    if not getattr(args, "no_coach", False):
+        return "--transcript-only needs --no-coach"
+    if getattr(args, "general_coach", False):
+        return "--transcript-only cannot be combined with --general-coach"
+    if getattr(args, "coach_start", COACH_MODE_ON) != COACH_MODE_ON:
+        return "--transcript-only cannot be combined with --coach-start"
+    return None
+
+
 async def _async_main(args: argparse.Namespace) -> int:
+    refusal = _transcript_only_refusal(args)
+    if refusal is not None:
+        print(f"ERROR: {refusal}", file=sys.stderr)
+        return 2
     # Combinations a general coach cannot honour, refused before anything is
     # resolved. `--read-from` would be recorded in `grounding_sources` as
     # material the coach could see, when a general coach reads none.
@@ -1610,6 +1689,8 @@ async def _async_main(args: argparse.Namespace) -> int:
         participant=getattr(args, "participant", None),
     )
     metadata["audio_retained"] = retain_audio
+    if getattr(args, "transcript_only", False):
+        metadata[call_kind.TRANSCRIPT_ONLY_KEY] = True
     store.write_metadata(metadata)
     # Printed at START, not only at close -- a user who cannot see what the
     # system is doing cannot tell a working system from a dead one
@@ -1894,6 +1975,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         worker = StreamWorker(
             engine=_engine_for(engines, speaker, cfg.engine_name), frame_queue=capture.queue, store=store,
             speaker=speaker, sample_rate=cfg.sample_rate, audio_writer=audio_writer,
+            frame_ms=cfg.frame_ms,
             loop=loop, broadcast=(hub.broadcast if hub is not None else None),
             # Phase 4 (04-01-PLAN.md §C2/D-03, 04-02-PLAN.md §D9): the two
             # triggers stay structurally separate -- ONLY the interviewer's
@@ -2032,7 +2114,9 @@ async def _async_main(args: argparse.Namespace) -> int:
         hand_mark=hand_mark_window,
     )
     control = ControlChannel(
-        sys.stdin, on_microphone=microphone_toggle.set, on_coach=on_coach, on_survey=on_survey
+        sys.stdin, on_microphone=microphone_toggle.set, on_coach=on_coach, on_survey=on_survey,
+        # Every run, coached or not: a Just-transcript call is where marks matter most.
+        on_mark=_mark_handler(store, lambda line: print(line, flush=True)),
     )
     control.start()
 
@@ -2041,7 +2125,9 @@ async def _async_main(args: argparse.Namespace) -> int:
     # pair already exposes publicly, not something the client can miss.
     # Skipped entirely under `--no-serve` -- there is no hub to push to.
     status_poll_task: Optional[asyncio.Task] = None
+    levels_task: Optional[asyncio.Task] = None
     if not no_serve:
+        levels_task = asyncio.create_task(_levels_loop(pairs, hub, LEVELS_INTERVAL_S))
         status_poll_task = asyncio.create_task(
             _status_poll_loop(
                 pairs, status_board, hub, cfg.status_poll_interval_s,
@@ -2106,6 +2192,9 @@ async def _async_main(args: argparse.Namespace) -> int:
             heartbeat_timeout_ms=cfg.heartbeat_timeout_ms,
             reconnect_backoff_base_ms=cfg.reconnect_backoff_base_ms,
             reconnect_backoff_cap_ms=cfg.reconnect_backoff_cap_ms,
+            # The share page (2026-12-07): frames of one shared tab, kept in
+            # this session's folder only when the user shares one.
+            frame_store=FrameStore(session_dir, started_at=session_started_at(session_dir)),
         )
         server = web_server.build_uvicorn_server(
             app,
@@ -2188,8 +2277,16 @@ async def _async_main(args: argparse.Namespace) -> int:
         # ordered-shutdown discipline as everything else in this block.
         if status_poll_task is not None:
             await _cancel_and_await(status_poll_task, task_name="status-poll-task")
+        if levels_task is not None:
+            await _cancel_and_await(levels_task, task_name="levels-task")
         for pair in pairs:
             pair.supervisor.stop()
+        # Every worker is asked first, then joined: a worker stuck mid-outage
+        # (a reconnect's open, a stalled send) waits ONCE across all sides,
+        # not once per side -- two sequential 15 s joins outlast the overlay's
+        # 20 s kill, and a killed child never writes its `closed_at`.
+        for pair in pairs:
+            pair.worker.request_stop()
         for pair in pairs:
             pair.worker.stop()
         # Phase 4 (04-01-PLAN.md §C3, 04-02-PLAN.md §D9): stopped once no
@@ -2630,6 +2727,10 @@ def run_extract(args: argparse.Namespace) -> int:
     if not session_dir.is_dir():
         print(f"ERROR: no session directory found at {session_dir}", file=sys.stderr)
         return 1
+    if call_kind.session_is_transcript_only(session_dir):
+        print(f"ERROR: {session_dir.name} is a transcript-only call: it is kept out of the research results",
+              file=sys.stderr)
+        return 2
     outcome = _extract_session(cfg, session_dir)
     if outcome != _EXTRACT_FAILED:
         print()
@@ -2899,7 +3000,7 @@ def _critique_all(args: argparse.Namespace, cfg) -> int:
     command a reader already trusts. A session with nothing to judge (a
     device test, an aborted start) is skipped, not counted as a failure."""
     pending = []
-    for session_id in list_session_ids(cfg.sessions_root):
+    for session_id in call_kind.interview_ids(cfg.sessions_root):
         session_dir = cfg.sessions_root / session_id
         if (session_dir / coach_asked_store.CRITIQUE_DOC_FILENAME).is_file() and not args.force:
             continue
@@ -3535,6 +3636,26 @@ def _print_forget_plan(plan: "forget_mod.Plan") -> None:
         print(f"  overlay log: {log_file}")
 
 
+def run_move_call(args: argparse.Namespace) -> int:
+    """`move-call` (app/session/move.py). `--project` names where the call is
+    now, and is required: the root sessions/ folder is not a project, and the
+    shared `--project` help says omitting it means the root."""
+    from app.session import move as move_mod
+
+    if args.project is None:
+        print("ERROR: name the project the call is in now with --project (for example --project _unfiled)")
+        return 2
+    try:
+        session_id = forget_mod.validate_session_id(args.session)
+        source = projects_mod.resolve(args.project)
+        moved = move_mod.move_call(source.sessions_root / session_id, args.to)
+    except (forget_mod.SessionIdError, projects_mod.ProjectPathError, move_mod.MoveRefused) as exc:
+        print(f"ERROR: {exc}")
+        return 2
+    print(f"Moved to {moved}")
+    return 0
+
+
 def run_forget(args: argparse.Namespace) -> int:
     """`forget` (app/session/forget.py). Plans first; deletes only on --yes."""
     try:
@@ -3626,6 +3747,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return run_fetch_voiceprint_model(args)
         if args.command == "forget":
             return run_forget(args)
+        if args.command == "move-call":
+            return run_move_call(args)
         if args.command in ("diarize-after", "confirm-speakers"):
             return run_evidence_step(args)
         if args.command == "kb":

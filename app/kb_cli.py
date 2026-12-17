@@ -28,7 +28,7 @@ from app.kb import index as kb_index
 from app.kb import sources
 from app.kb.document import RESEARCH, SOURCE_TYPES, SPOKEN_TYPES
 from app.kb.store import KNOWLEDGE_DIR_NAME, KnowledgeStore, KnowledgeStoreError
-from app.session.reader import list_session_ids
+from app.session.call_kind import interview_ids
 
 LOCAL_ONLY_NOTE = "Indexed on this machine only; nothing was sent anywhere."
 DIGEST_NOTE = ("Research and code reach the live coach only through `kb digest`, which sends them "
@@ -111,7 +111,7 @@ def run(args: argparse.Namespace) -> int:
 def _add(args: argparse.Namespace, store: KnowledgeStore, paths: projects_mod.ProjectPaths) -> int:
     targets = list(args.paths)
     if args.sessions:
-        targets.extend(paths.sessions_root / session_id for session_id in list_session_ids(paths.sessions_root))
+        targets.extend(paths.sessions_root / session_id for session_id in interview_ids(paths.sessions_root))
     if not targets:
         print("ERROR: nothing to add: give a path, or --sessions", file=sys.stderr)
         return 2

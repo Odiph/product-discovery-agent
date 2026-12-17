@@ -162,6 +162,18 @@ DEFAULT_HEARTBEAT_TIMEOUT_MS = 5000
 # min(cap, base * 2^n) with +-20% jitter (03-RESEARCH §2's "Reconnect backoff shape").
 DEFAULT_RECONNECT_BACKOFF_BASE_MS = 500
 DEFAULT_RECONNECT_BACKOFF_CAP_MS = 10000
+# The live transcription worker (2026-12-17 real call): one engine call (a send or a poll) in
+# flight longer than this is a dead connection -- a websocket send into a stalled TCP path blocks
+# with no limit, and its own keepalive waits behind the same lock. 150 ms frames never take
+# seconds to send on a live link.
+DEFAULT_STT_CALL_STALL_S = 10.0
+# A reopened session counts as recovered once it has run this long without an error; until then
+# the side stays "down" (one failure event per outage, not one per flapping attempt).
+DEFAULT_STT_RECOVERY_CONFIRM_S = 5.0
+# ...and when the engine can say whether the server has answered since the reopen
+# (`heard_from_server`), a session it has NOT answered is trusted only after this long:
+# a half-dead path accepts sends into the kernel buffer before a send sticks.
+DEFAULT_STT_RECOVERY_UNHEARD_S = 30.0
 # How often the async status poller re-checks worker.failed / capture.is_dead and pushes a
 # server_status message on change (§Q6/§Q7). Reads state each StreamPair already exposes
 # publicly -- no new callback into app/capture/supervisor.py or app/stt/live.py.

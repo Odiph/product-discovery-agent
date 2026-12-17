@@ -18,11 +18,12 @@ from typing import Any, Callable, Optional, Sequence
 
 from app import config as config_mod
 from app import project_meta
-from app import projects as projects_mod
-from app.overlay import crashlog
+from app.overlay import crashlog, picker_model
 from app.overlay.coach_memory import SETTINGS_FILENAME, CoachMemory
 from app.overlay.position_memory import POSITION_FILENAME, PositionMemory
 from app.overlay.controller import OverlayController
+from app.overlay.picker_model import PickerRow
+from app.overlay.picker_prefs import PREFS_FILENAME, PickerPrefs
 from app.overlay.session import InterviewSession
 from app.overlay.single_instance import EXIT_SIGNALLED, SingleInstance, show_running
 
@@ -31,18 +32,18 @@ logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def active_projects() -> "tuple[str, ...]":
-    """The projects offered in the picker.
+def active_rows(show_demos: bool) -> "tuple[PickerRow, ...]":
+    """The rows offered in the NEW CALL picker (UX redesign phase 1).
 
-    Every node in the tree, ordered by `project_meta.for_picker` so the
-    unfiled bucket lands LAST rather than at the top, where `_`'s sort order
-    would otherwise put it and where the first row reads as the default.
+    `picker_model.build_rows` lists every node through `project_meta.for_picker`
+    -- the one filter every project list goes through -- then labels, nests,
+    hides junk and demos, and puts the most recent first.
 
-    The bucket is created here rather than at install time because this runs
-    on every press of the record button: a fresh clone, or a tree the operator
-    deleted, gets it back without a reinstall."""
+    The unfiled bucket is created here rather than at install time because
+    this runs on every press of the record button: a fresh clone, or a tree
+    the operator deleted, gets it back without a reinstall."""
     project_meta.ensure_unfiled()
-    return tuple(node.path for node in project_meta.for_picker(projects_mod.list_projects()))
+    return picker_model.build_rows(show_demos=show_demos)
 
 
 def parse_overlay_args(argv: "Optional[Sequence[str]]") -> argparse.Namespace:
@@ -109,27 +110,45 @@ def _start_ui(
         loopback_only: bool = False,
         general_coach: bool = False,
         coach_start: str = "on",
+        transcript_only: bool = False,
     ) -> InterviewSession:
         session = InterviewSession(
             project, events=events, port=cfg.app_port, coached=coached,
             loopback_only=loopback_only, general_coach=general_coach,
-            coach_start=coach_start, log_name=log_name,
+            coach_start=coach_start, transcript_only=transcript_only, log_name=log_name,
         )
         session.start()
         return session
 
+    prefs = PickerPrefs(REPO_ROOT / PREFS_FILENAME)
     window = window_factory(
         on_record_pressed=lambda: controller.on_record_pressed(),
-        on_project_chosen=lambda p, loopback_only=False, record_only=False: controller.on_project_chosen(
-            p, loopback_only=loopback_only, record_only=record_only
-        ),
+        on_row_selected=lambda path: controller.on_row_selected(path),
+        on_call_type_selected=lambda kind: controller.on_call_type_selected(kind),
+        on_show_demos_toggled=lambda: controller.on_show_demos_toggled(),
+        on_start_held=lambda: controller.on_start_held(),
+        on_picker_cancelled=lambda: controller.on_picker_cancelled(),
+        on_new_project_requested=lambda: controller.on_new_project_requested(),
+        on_new_project_submitted=lambda name, outcome: controller.on_new_project_submitted(name, outcome),
+        on_new_project_cancelled=lambda: controller.on_new_project_cancelled(),
+        on_copy_debrief=lambda: controller.on_copy_debrief(),
+        on_file_under=lambda: controller.on_file_under(),
+        on_file_here=lambda: controller.on_file_here(),
+        on_card_new_call=lambda: controller.on_card_new_call(),
+        on_card_close=lambda: controller.on_card_close(),
         on_stop_pressed=lambda: controller.on_stop_pressed(),
         on_mic_toggled=lambda: controller.on_mic_toggled(),
+        on_share_tab=lambda: controller.on_share_tab(),
         on_coach_mode=lambda mode: controller.on_coach_mode(mode),
         on_coach_hide=lambda: controller.on_coach_hide(),
         on_skip=lambda: controller.on_skip(),
         on_undo_skip=lambda: controller.on_undo_skip(),
         on_mark_asked=lambda: controller.on_mark_asked(),
+        # The live panel (UX redesign phase 2).
+        on_mark=lambda: controller.on_mark(),
+        on_card_dismissed=lambda key: controller.on_card_dismissed(key),
+        captions_folded=prefs.captions_folded,
+        on_captions_folded=prefs.remember_captions,
         # Lambdas, all of them, because `controller` and `_close` are defined
         # BELOW: passing a bare name here raises UnboundLocalError.
         # With no tray there is nowhere to hide to: Escape quits instead.
@@ -148,11 +167,16 @@ def _start_ui(
     if use_banner:
         window.hide()
     controller = controller_factory(
-        window=window, list_projects=active_projects, start_session=_start,
+        window=window, list_rows=active_rows, start_session=_start,
         coach_memory=CoachMemory(REPO_ROOT / SETTINGS_FILENAME),
+        prefs=prefs,
+        # Lambda: `tray` is made BELOW. A tray without `notify` (or none at
+        # all) means no notification, never an error.
+        notify=lambda title, message: _notify(tray, title, message),
     )
     tray = tray_factory(
         on_open=lambda: controller.post(controller.on_show_requested),
+        on_new_call=lambda: controller.post(controller.on_new_call_requested),
         # Asks first mid-recording (the user, 2026-11-27); quits at once otherwise.
         on_quit=lambda: controller.post(lambda: controller.on_tray_quit_requested(_close)),
     )
@@ -183,6 +207,11 @@ def _start_ui(
     if use_banner:
         _open_banner(window, splash_factory)
     controller.attach(window.root)
+    # Every 2s while shown: back onto a monitor if it drifted off one
+    # (2026-12-17). Optional so a stand-in window need not have it.
+    watch = getattr(window, "watch_visibility", None)
+    if callable(watch):
+        watch()
     print("Overlay running. In the tray when hidden; Escape hides, Ctrl+Q or the tray's Quit quits.")
     if log_path is not None:
         print(f"Log: {log_path}")
@@ -194,6 +223,12 @@ def _start_ui(
         # or the overlay never exits. Found live 2026-11-26. `stop` is idempotent.
         tray.stop()
     return 0
+
+
+def _notify(tray: Any, title: str, message: str) -> None:
+    send = getattr(tray, "notify", None)
+    if callable(send):
+        send(title, message)
 
 
 def _open_banner(window: Any, splash_factory: "Optional[Callable[..., Any]]") -> None:

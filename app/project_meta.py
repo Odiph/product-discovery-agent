@@ -183,6 +183,16 @@ def _read_meta(node_dir: Path) -> "Optional[dict]":
     return data if isinstance(data, dict) else None
 
 
+def agent_transcripts(node_dir: Path) -> bool:
+    """Whether this node lets an agent read its INTERVIEW transcripts through
+    MCP `get_transcript` (2026-12-15, owner decision). Only the JSON value
+    `true` turns it on: `"true"`, `1`, a malformed file or no file all keep
+    today's promise that an interview's words never leave through MCP. The
+    safe direction is the default, so every doubt reads as off."""
+    meta = _read_meta(node_dir)
+    return meta is not None and meta.get("agent_transcripts") is True
+
+
 def _declared_status(node_dir: Path) -> "Optional[str]":
     """The `status` string a node declares. See `_declared_string`."""
     return _declared_string(node_dir, "status")
@@ -226,6 +236,22 @@ def corpus_kind_of(node_dir: Path) -> str:
     if declared in (CORPUS_DEMO, CORPUS_REAL):
         return declared
     return CORPUS_UNDECLARED
+
+
+def has_coach_material(project_path: str, *, repo_root: "Optional[Path]" = None) -> bool:
+    """Whether a project has a brief or a survey ON DISK, readable or not.
+
+    Existence only, never parsing. The overlay starts a project with NEITHER
+    file with the general coach; a project with a broken or half-written one
+    must still take the grounded path, where `start` refuses it loudly, so the
+    operator learns the file is bad instead of being silently downgraded."""
+    from app.coach.context import BRIEF_FILENAME, SURVEY_FILENAME
+
+    try:
+        context_dir = projects_mod.resolve(project_path, repo_root=repo_root).context_dir
+    except projects_mod.ProjectPathError:
+        return False
+    return (context_dir / BRIEF_FILENAME).exists() or (context_dir / SURVEY_FILENAME).exists()
 
 
 def is_archived(project_path: str, *, repo_root: "Optional[Path]" = None) -> bool:

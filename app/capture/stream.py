@@ -32,6 +32,9 @@ from app.capture.levels import RecentLevel
 
 logger = logging.getLogger(__name__)
 
+# One overflow line per interval per stream, however fast frames are dropped.
+DROP_LOG_INTERVAL_S = 10.0
+
 FrameKind = Literal["real", "synthesized"]
 _SAMPLE_WIDTH_BYTES = 2  # paInt16
 
@@ -90,6 +93,11 @@ class CaptureStream:
         queue_max_frames = max(1, int(queue_max_seconds * 1000 / frame_ms))
         self.queue: "queue.Queue[CaptureFrame]" = queue.Queue(maxsize=queue_max_frames)
         self.health = CaptureHealth()
+        # Overflow reporting (2026-12-17): the first drop is logged at once,
+        # then one summary per `DROP_LOG_INTERVAL_S`; the count stays exact.
+        # A per-frame WARNING made a 15 MB log out of one dead STT stream.
+        self._clock = time.monotonic
+        self._last_drop_log_at: Optional[float] = None
         # The live level probe. Read by the status poller to tell "this side
         # has gone silent because it is broken" apart from "this side has gone
         # silent because nobody is talking" -- see `app/session/feed_watch.py`.
@@ -409,13 +417,15 @@ class CaptureStream:
         self._enqueue(frame)
         self.health.queue_depth = self.queue.qsize()
 
-    def recent_peak_dbfs(self, *, at_s: "Optional[float]" = None) -> "Optional[float]":
+    def recent_peak_dbfs(
+        self, *, at_s: "Optional[float]" = None, within_s: "Optional[float]" = None,
+    ) -> "Optional[float]":
         """The loudest real audio this stream has carried recently, or `None`
         if it has carried none to measure. Safe to call from the poller
         thread: the probe is append-and-trim over a deque, and a read that
         races a push sees either the frame or not, never a torn value."""
         return self._recent_level.peak_dbfs(
-            at_s=time.monotonic() if at_s is None else at_s
+            at_s=time.monotonic() if at_s is None else at_s, within_s=within_s,
         )
 
     def _enqueue(self, frame: CaptureFrame) -> None:
@@ -431,10 +441,13 @@ class CaptureStream:
         except queue.Empty:
             pass
         self.health.dropped_frame_count += 1
-        logger.warning(
-            "capture queue overflow, dropped oldest frame speaker=%s total_dropped=%d",
-            self._label, self.health.dropped_frame_count,
-        )
+        now = self._clock()
+        if self._last_drop_log_at is None or now - self._last_drop_log_at >= DROP_LOG_INTERVAL_S:
+            self._last_drop_log_at = now
+            logger.warning(
+                "capture queue overflow, dropping oldest frames speaker=%s total_dropped=%d",
+                self._label, self.health.dropped_frame_count,
+            )
         try:
             self.queue.put_nowait(frame)
         except queue.Full:

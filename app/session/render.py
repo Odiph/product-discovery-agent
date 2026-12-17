@@ -58,6 +58,11 @@ from app.coach.coverage import is_asked_by_hand
 from app.coach.skips import EVENT_COVERAGE_SKIPPED, EVENT_COVERAGE_UNSKIPPED, skipped_question_ids
 from app.device_words import DEVICE_UNAVAILABLE_TEXT, DEVICE_WARNING_RESET_TEXT, failed_why_words, why_words
 from app.session import evidence as evidence_mod
+from app.session.marks import read_marks
+
+# A marked moment in the rendered timeline (UX redesign phase 2).
+MARK_KIND = "mark"
+MARK_LINE = "\u2605 marked moment"
 from app.session import evidence_view
 from app.session.bleed import detect_bleed
 from app.session.reader import SessionReadResult, read_session
@@ -361,8 +366,12 @@ def render_session(session_dir: Path, *, context_dir: "Optional[Path]") -> str:
     session_time = _build_session_time_fn(result.records)
     # At a tie, a segment before an event: a confirmed turn's seq and a live
     # event's seq are different numberings, so seq alone no longer orders them.
+    # Marked moments (UX redesign phase 2) live in their own file; they join
+    # the timeline here, in memory only, on the same clock events carry.
+    marks = tuple({"kind": MARK_KIND, "at_s": t, "seq": 0} for t in read_marks(session_dir))
     ordered = sorted(
-        result.records, key=lambda r: (session_time(r), r.get("kind") != "segment", r.get("seq", 0))
+        (*result.records, *marks),
+        key=lambda r: (session_time(r), r.get("kind") != "segment", r.get("seq", 0)),
     )
 
     if not ordered:
@@ -533,6 +542,16 @@ def _format_operator_event_line(record: "dict[str, Any]", *, elapsed: str) -> "O
         return f"> [{elapsed}] question {detail.get('question_id')!r} skipped by you"
     if event == EVENT_COVERAGE_UNSKIPPED:
         return f"> [{elapsed}] skip undone: {detail.get('question_id')!r}"
+    who = record.get("speaker") or "the"
+    if event == "stream-failure":
+        # The live worker's outage pair (2026-12-17), in words: the error
+        # TYPE only -- the message is a vendor's text, not for a shared page.
+        return f"> [{elapsed}] {who} transcription lost ({detail.get('error_type') or 'error'}), reconnecting"
+    if event == "stream-recovered":
+        attempts = int(detail.get("attempts") or 0)
+        noun = "attempt" if attempts == 1 else "attempts"
+        return (f"> [{elapsed}] {who} transcription back after {round(float(detail.get('down_s') or 0))} s"
+                f" ({attempts} {noun})")
     return None
 
 
@@ -698,7 +717,9 @@ def _render_timeline(
             current_speaker = None
 
         elapsed = _format_elapsed(session_time(record))
-        if kind == "suggestion":
+        if kind == MARK_KIND:
+            lines.append(f"> [{elapsed}] {MARK_LINE}")
+        elif kind == "suggestion":
             lines.extend(
                 _format_suggestion_block(
                     record, elapsed=elapsed, fact_lookup=fact_lookup, fact_note=fact_note,

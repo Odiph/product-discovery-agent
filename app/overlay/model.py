@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import textwrap
 from dataclasses import dataclass, field, replace
-from typing import Any, Mapping, Optional
+from pathlib import PureWindowsPath
+from typing import Any, Literal, Mapping, Optional
 
 from app.control import COACH_STATE_ASKED_ALREADY, COACH_STATE_ASKED_CLOSED
 from app.device_words import (
@@ -38,6 +39,7 @@ from app.device_words import (
     shorten,
     why_words,
 )
+from app.overlay.session import CLEAN_EXIT_MESSAGE
 from app.web.status import (
     FAILED_SIDE_COACH,
     REASON_LAGGING,
@@ -58,6 +60,12 @@ STATE_IDLE = "idle"
 STATE_PICKING = "picking"
 STATE_RECORDING = "recording"
 STATE_STOPPING = "stopping"
+# The new-project form, reached from the picker's "+ New project" row (UX
+# redesign phase 1). Not a recording, so Escape may close the overlay from it.
+STATE_NEW_PROJECT = "new-project"
+# After a clean stop (UX redesign phase 3, revised 2026-12-15): the call-done
+# card. Not a recording, so Escape closes it like Close.
+STATE_CALL_DONE = "call-done"
 
 # What the recording panel says when the coach has produced nothing yet. NOT
 # "no suggestions" -- an empty coach region and a coach that has not answered
@@ -123,6 +131,29 @@ QUESTION_NO_MIC_TEXT = "no microphone open -- the survey cannot advance"
 MIC_ON_TEXT = "MIC ON"
 MIC_OFF_TEXT = "MIC OFF"
 MIC_ON_HINT = "click to release the microphone"
+# The live panel's `⋯` menu (UX redesign phase 2, `app/overlay/panel_menu.py`).
+MENU_MIC_ON = "Microphone: on (click to release)"
+MENU_MIC_OFF = "Microphone: off (click to re-open)"
+MENU_SHARE_TAB = "Share the call's tab \u203a"
+MENU_COACH_HIDE = "Hide this suggestion"
+MENU_COACH_MUTE = "Mute coach"
+MENU_COACH_OFF = "Turn coach off"
+MENU_COACH_UNMUTE = "Unmute coach"
+MENU_COACH_ON = "Turn coach on"
+MENU_MARK = "\u2605 Mark this moment"
+MENU_SOUND = "Sound settings \u203a"
+MENU_SIZE = "Bigger / smaller"
+# The live panel's body (UX redesign phase 2, mockup live-health.html).
+NEXT_TEXT = "NEXT \u00b7 {k} of {n}"
+NEXT_HEADING_TEXT = "NEXT"
+COACH_SUGGESTS_TEXT = "COACH SUGGESTS"
+CAPTIONS_TEXT = "CAPTIONS"
+CAPTIONS_OPEN_GLYPH = "\u25be"
+CAPTIONS_FOLDED_GLYPH = "\u25b8"
+STAR_GLYPH = "\u2605"
+MARK_BUTTON_TEXT = "Mark this moment"
+NO_COACH_LIVE_TEXT = "No coach on this call \u00b7 nothing sent to the AI live"
+CAPTION_LABELS = {"interviewer": "YOU", "interviewee": "THEM"}
 MIC_OFF_HINT = "device released -- click to re-open"
 
 # --- what the capture is doing ---------------------------------------------
@@ -138,32 +169,37 @@ MIC_OFF_HINT = "device released -- click to re-open"
 # Shorter than the phone's, because this panel is read in under a second over
 # the top of a call window -- but never shorter in a way that drops the
 # distinction.
-STATUS_NO_AUDIO_THEIRS_TEXT = "no audio from the call -- are they still unmuted?"
-STATUS_NO_AUDIO_MINE_TEXT = "no audio from your microphone -- check it is unmuted"
-STATUS_LAGGING_TEXT = "audio is arriving late -- the transcript is behind"
+# The texts live in `app/status_words.py` (UX redesign phase 2, one shared
+# vocabulary) and are re-exported here under their old names.
+from app.status_words import (  # noqa: E402 -- kept beside the reasoning above
+    STATUS_COACH_DOWN_TEXT,
+    STATUS_LAGGING_TEXT,
+    STATUS_NO_AUDIO_MINE_TEXT,
+    STATUS_NO_AUDIO_THEIRS_TEXT,
+    STATUS_NO_TRANSCRIPT_MINE_TEXT,
+    STATUS_NO_TRANSCRIPT_THEIRS_TEXT,
+    STATUS_STREAM_DOWN_TEXT,
+)
 # Sound is arriving and none of it is becoming words, while the other side is
 # fine. Worded as the cause rather than the symptom: "nothing transcribed" sends
 # an operator hunting through the app, and the answer is almost always that the
 # call is playing through a different output than the one being captured.
-STATUS_NO_TRANSCRIPT_THEIRS_TEXT = "nothing transcribed from the call -- check you are capturing the output it plays through"
-STATUS_NO_TRANSCRIPT_MINE_TEXT = "nothing transcribed from your microphone -- check the right one is selected"
-STATUS_COACH_DOWN_TEXT = "suggestions unavailable -- the recording continues"
-STATUS_STREAM_DOWN_TEXT = "transcription stopped on the laptop"
 
 # --- deliberate gestures ---------------------------------------------------
 #
-# Starting and stopping an interview both require Ctrl to be held. The overlay
-# floats over the call window, always on top, and a stray click lands on it
-# rather than on whatever was behind it -- so an un-modified click must never
-# begin or end a recording. Ending one is the expensive direction: the customer
-# is mid-sentence and the capture simply stops.
+# Starting and stopping a call are both HELD (UX redesign phase 1, replacing
+# Ctrl+click; the rule is `app/overlay/hold.py`). The overlay floats over the
+# call window, always on top, and a stray click lands on it rather than on
+# whatever was behind it -- so a plain click must never begin or end a
+# recording. Ending one is the expensive direction: the customer is
+# mid-sentence and the capture simply stops.
 #
-# The unmodified click is NOT swallowed silently. A dead control teaches the
+# The plain short click is NOT swallowed silently. A dead control teaches the
 # operator the overlay is broken; a control that says what it wants teaches
 # them the gesture once. That is the whole reason these are strings rather
 # than a bare `return`.
-RECORD_HINT_TEXT = "hold Ctrl and click to start"
-STOP_HINT_TEXT = "hold Ctrl and click to stop"
+RECORD_HINT_TEXT = "hold the button to start"
+STOP_HINT_TEXT = "hold the button to stop"
 QUIT_WHILE_RECORDING_HINT_TEXT = "Ctrl+Escape to stop the interview and quit"
 # The tray's Quit during a recording asks this first (the user, 2026-11-27:
 # quitting stopped the recording and the overlay vanished with no word, which
@@ -221,21 +257,60 @@ ASKED_NOTE_TEXTS = {
 # poll (`OverlayController.poll`), on the controller's clock.
 ASKED_NOTE_VISIBLE_S = 3.0
 
-# The picker's per-project "record only" (2026-11-30, issue #28): that
-# recording starts with the coach OFF from its first second. A link on each
-# row, never a checkbox: a pre-flight toggle is what the operator missed twice
-# (see `window._draw_picking`). The hint is honest about what still leaves the
-# laptop: audio still goes to the transcription service.
-RECORD_ONLY_TEXT = "record only"
-# "during the call" (2026-11-30, issue #28): what is said while the coach is
-# off stays out of every model call made during the call, after it is turned
-# back on too (`app/coach/sharing.py`). Not "never": `extract` and `coverage
-# --yes` send the transcript to the model after the call, off stretches
-# included, when the operator runs them.
-RECORD_ONLY_HINT_TEXT = (
-    "record only: coach off from the start; what is said while it is off is not sent "
-    "to the AI model during the call (speech is still transcribed)"
-)
+
+# --- the new-call picker and the new-project form (UX redesign phase 1) ---------
+#
+# Exact copy approved in the mockups (docs/superpowers/specs/
+# 2026-12-13-ux-redesign-mockups/flow-b.html, screens 1-2). The call type is
+# ONE switch for the whole picker, not a link per row: the per-row "record
+# only" / "transcript only" links leave the picker, and switching the coach
+# off lives in the live panel.
+PICKER_HEADING = "NEW CALL"
+PICKER_RECENT = "RECENT"
+NEW_PROJECT_ROW = "+ New project"
+CALL_INTERVIEW_TEXT = "Interview"
+CALL_INTERVIEW_SUB = "coach helps you"
+CALL_TRANSCRIPT_TEXT = "Just transcript"
+CALL_TRANSCRIPT_SUB = "sales, partners"
+HOLD_TO_START_TEXT = "\u25cf HOLD TO START"
+HOLD_TO_STOP_TEXT = "\u25a0 HOLD TO STOP"
+SHOW_DEMOS_TEXT = "Show demo projects"
+HIDE_DEMOS_TEXT = "Hide demo projects"
+CANCEL_TEXT = "Cancel"
+NEW_PROJECT_HEADING = "NEW PROJECT"
+NEW_PROJECT_NAME_LABEL = "Name"
+NEW_PROJECT_OUTCOME_LABEL = "What are you trying to learn? (one line, optional)"
+NEW_PROJECT_CREATE = "CREATE"
+NEW_PROJECT_FOOTNOTE = "You can write the brief and survey later"
+# The call-done card (UX redesign phase 3, revised 2026-12-15).
+CALL_DONE_HEADING = "CALL DONE \u00b7 {length} \u00b7 SAVED"
+FILED_UNDER_TEXT = "Filed under {label}"
+COVERED_TEXT = "Covered {k} of {n} questions"
+MARKS_DONE_TEXT = "{n} marked moments"
+COPY_DEBRIEF_TEXT = "COPY DEBRIEF COMMAND"
+FILE_UNDER_TEXT = "File under \u203a"
+NEW_CALL_TEXT = "New call"
+CLOSE_TEXT = "Close"
+COPIED_TEXT = "Copied. Paste it into Claude Code."
+FILE_UNDER_HEADING = "FILE UNDER"
+FILE_HERE_TEXT = "FILE HERE"
+DEBRIEF_COMMAND = "/discovery:debrief"
+
+
+def format_length(seconds: int) -> str:
+    """`m:ss` under an hour, `h:mm:ss` from an hour."""
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def debrief_command(project: str, session_dir: str) -> str:
+    """What the card copies: the plugin command naming this call. The folder
+    name is the session id. `PureWindowsPath` splits on either slash, so a
+    POSIX path (macOS) and a Windows one both give it."""
+    return f"{DEBRIEF_COMMAND} {project}/{PureWindowsPath(session_dir).name}"
+
 # A GENERAL coach (an unfiled recording, 2026-11-27): no brief or survey behind
 # it. The header says so, and switched off it says what turning on would give.
 COACH_GENERAL_TAG = "general"
@@ -244,6 +319,73 @@ COACH_GENERAL_OFF_HINT = "no project brief here: turning on gives general interv
 # How long `undo` stays beside `skip` after a skip. Long enough to notice a
 # misclick mid-sentence, short enough not to become one more control to read.
 UNDO_VISIBLE_S = 8
+
+
+# The live panel's captions (UX redesign phase 2): how many of the newest lines
+# the state keeps (a Just-transcript call shows them all), and how long one
+# line may be before it is cut to its tail.
+CAPTION_KEEP = 5
+CAPTION_MAX_CHARS = 52
+CAPTION_SPEAKERS = frozenset({"interviewer", "interviewee"})
+
+BodyKind = Literal["scripted", "general", "transcript", "uncoached"]
+
+
+@dataclass(frozen=True)
+class Caption:
+    """One transcribed line, as the panel shows it."""
+
+    seq: int
+    speaker: str
+    text: str
+    audio_end_s: float
+
+
+def cut_caption(text: str, limit: int = CAPTION_MAX_CHARS) -> str:
+    """The last `limit` characters behind a leading ellipsis: the newest words
+    are the ones that prove it is hearing. A plain slice of the string, so
+    nothing is reordered -- Hebrew and mixed lines stay exactly as spoken."""
+    if len(text) <= limit:
+        return text
+    tail = text[-limit:]
+    # Start at a word when one begins inside the tail, so it never opens
+    # mid-word ("...y used it once"). Still a plain slice of the original.
+    space = tail.find(" ")
+    if 0 <= space < len(tail) - 1:
+        tail = tail[space + 1:]
+    return "\u2026" + tail
+
+
+def level_bars(dbfs: "Optional[float]") -> int:
+    """0-4 lit bars for one side: the thresholds `app/capture/levels.py`
+    already judges a feed by. `None` (not measured) is 0, never a guess."""
+    from app.capture.levels import GOOD_MAX_DBFS, GOOD_MIN_DBFS, SILENCE_MAX_DBFS, TOO_QUIET_MAX_DBFS
+
+    if dbfs is None or dbfs <= SILENCE_MAX_DBFS:
+        return 0
+    for bars, ceiling in ((1, TOO_QUIET_MAX_DBFS), (2, GOOD_MIN_DBFS), (3, GOOD_MAX_DBFS)):
+        if dbfs <= ceiling:
+            return bars
+    return 4
+
+
+def _bars(value: Any) -> int:
+    """A `levels` value as meter bars: anything not a number is 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return level_bars(float(value))
+
+
+def _caption(message: "Mapping[str, Any]") -> "Optional[Caption]":
+    """A `segment` message as a caption, or `None` when it cannot be one."""
+    seq, end, text = message.get("seq"), message.get("audio_end_s"), message.get("text")
+    if isinstance(seq, bool) or not isinstance(seq, int):
+        return None
+    if isinstance(end, bool) or not isinstance(end, (int, float)):
+        return None
+    if message.get("speaker") not in CAPTION_SPEAKERS or not isinstance(text, str) or not text.strip():
+        return None
+    return Caption(seq=seq, speaker=message["speaker"], text=text.strip(), audio_end_s=float(end))
 
 
 def quit_is_allowed(phase: str) -> bool:
@@ -424,10 +566,64 @@ class OverlayState:
     full record-to-stop cycle; that is why it was found by reading rather than
     by using."""
 
+    level_you: int = 0
+    level_them: int = 0
+    """The last `levels` reading per side, as the 0-4 bars the meters draw.
+    Bars, not dBFS: a reading that leaves the meters where they were is then an
+    EQUAL state, and the panel is not rebuilt for it (review, 2026-12-17)."""
+
+    captions: "tuple[Caption, ...]" = ()
+    """The newest `CAPTION_KEEP` lines, in SPEECH order (`audio_end_s`): the
+    two streams' workers finish at different times, so arrival order is not
+    the order things were said."""
+
+    transcript_only: bool = False
+    """A "Just transcript" call: no coach, the captions are the panel."""
+
+    marks_count: int = 0
+    """Marked moments, as the interview reported them (`[marks] N`)."""
+
+    dismissed_card: "Optional[str]" = None
+    """The problem card the operator dismissed, by key, until the key changes."""
+
+    # The call-done card (STATE_CALL_DONE). Set together by `call_done`.
+    done_session_dir: "Optional[str]" = None
+    done_project: "Optional[str]" = None
+    done_label: "Optional[str]" = None
+    done_length_s: int = 0
+    done_covered: "Optional[tuple[int, int]]" = None
+    done_marks: int = 0
+    done_note: "Optional[str]" = None
+    """A line under the card's buttons: "Copied", or why a move was refused."""
+
     # --- transitions ------------------------------------------------------
 
     def picking(self) -> "OverlayState":
         return replace(self, phase=STATE_PICKING, error=None)
+
+    @staticmethod
+    def call_done(*, session_dir: str, project: str, label: str, length_s: int,
+                  covered: "Optional[tuple[int, int]]", marks: int = 0) -> "OverlayState":
+        """A fresh state for the card: nothing of the recording carries over
+        but what the card shows."""
+        return OverlayState(
+            phase=STATE_CALL_DONE, done_session_dir=session_dir, done_project=project,
+            done_label=label, done_length_s=int(length_s), done_covered=covered,
+            done_marks=max(0, int(marks)),
+        )
+
+    def with_done_note(self, note: "Optional[str]") -> "OverlayState":
+        return replace(self, done_note=note)
+
+    def new_project(self) -> "OverlayState":
+        """The new-project form, with no error left over from the picker."""
+        return replace(self, phase=STATE_NEW_PROJECT, error=None)
+
+    def new_project_failed(self, message: str) -> "OverlayState":
+        """The form stays open with its reason (a duplicate name, a failed
+        write): sending the operator back to the picker would lose what they
+        typed."""
+        return replace(self, phase=STATE_NEW_PROJECT, error=message)
 
     def cancelled(self) -> "OverlayState":
         """Backing out of the picker returns to idle and forgets everything
@@ -443,6 +639,7 @@ class OverlayState:
         loopback_only: bool = False,
         general: bool = False,
         coach_mode: str = "on",
+        transcript_only: bool = False,
     ) -> "OverlayState":
         """A FRESH state, never a `replace` of this one -- see `cancelled()`
         for why a half-made selection must not survive into an interview.
@@ -460,6 +657,7 @@ class OverlayState:
             # `[coach-state]` report corrects it if it reached another.
             coach_general=general,
             coach_mode=coach_mode,
+            transcript_only=transcript_only,
         )
 
     def with_microphone(self, enabled: bool) -> "OverlayState":
@@ -480,6 +678,12 @@ class OverlayState:
                 return self
             return replace(self, mic_on=True, mic_listening_since_s=None)
         return replace(self, mic_on=False, mic_listening_since_s=None)
+
+    def with_marks(self, count: int) -> "OverlayState":
+        return replace(self, marks_count=max(0, int(count)))
+
+    def card_dismissed(self, key: str) -> "OverlayState":
+        return replace(self, dismissed_card=key)
 
     def ticked(self, elapsed_s: int) -> "OverlayState":
         if self.undo_question_id is not None and elapsed_s >= self.undo_expires_s:
@@ -566,7 +770,7 @@ class OverlayState:
             device_warnings=warnings, device_warning_since=since, device_notes=notes,
             device_short=short, device_names={**self.device_names, side: full},
             device_clash_seen=clash_seen, device_statuses={**self.device_statuses, side: status},
-            mic_listening_since_s=listening_since)
+            mic_listening_since_s=listening_since)._settled()
 
     def _keeps_speak_prompt(self, side: str, status: str, switched: bool, device: str) -> bool:
         """A repeated `listening` report must not drop the "say something" prompt."""
@@ -604,7 +808,57 @@ class OverlayState:
                 device_warnings={**state.device_warnings, "mic": DEVICE_SPEAK_TEXT.format(device=name)},
                 device_warning_since={**state.device_warning_since, "mic": now_s},
                 device_short={**state.device_short, "warning:mic": DEVICE_SPEAK_TEXT.format(device=small)})
-        return state
+        return state._settled()
+
+    def device_item(self, side: str) -> "Optional[tuple[str, str]]":
+        """(kind, long text) for one side's device line: kind is `warning`,
+        `notice` (a switch, fading) or `note` (dim). Same rules as
+        `_segment`, which the older two-line area draws from."""
+        segment = self._segment(side)
+        if segment is None:
+            return None
+        long_text, _short, warning = segment
+        if warning:
+            return "warning", long_text
+        if self.device_notices.get(side) == long_text:
+            return "notice", long_text
+        return "note", long_text
+
+    @property
+    def problem_key(self) -> "Optional[str]":
+        """Which problem card is due, by key, before any dismissal: the
+        server's report first (`<reason>:<side>`, the keys of
+        `app.status_words.CARDS`), then a device warning
+        (`device:<side>:<text>`), then a switch notice (`notice:<side>`)."""
+        if self.status == STATUS_FAILED and self.status_side != FAILED_SIDE_COACH:
+            return "stream-failure:-"
+        if self.status == STATUS_DEGRADED:
+            if self.status_reason == REASON_LAGGING:
+                return "lagging:-"
+            if self.status_reason in (REASON_NO_AUDIO, REASON_NO_TRANSCRIPT) and self.status_side in (
+                    "interviewer", "interviewee"):
+                return f"{self.status_reason}:{self.status_side}"
+        # The same order as the health line (`app/overlay/health.py`): a
+        # device warning, then the coach, then a switch notice.
+        for side in ("call", "mic"):
+            item = self.device_item(side)
+            if item is not None and item[0] == "warning":
+                return f"device:{side}:{item[1]}"
+        if self.status == STATUS_FAILED:
+            return "coach-failure:coach"
+        for side in ("call", "mic"):
+            item = self.device_item(side)
+            if item is not None and item[0] == "notice":
+                return f"notice:{side}"
+        return None
+
+    def _settled(self) -> "OverlayState":
+        """A dismissal lasts only while its problem does: once the due card
+        is another one (or none), the next time this problem comes back it
+        shows again."""
+        if self.dismissed_card is not None and self.problem_key != self.dismissed_card:
+            return replace(self, dismissed_card=None)
+        return self
 
     def _segment(self, side: str) -> "Optional[tuple[str, str, bool]]":
         """(long, short, is_warning) for one side. R18: its live switch notice
@@ -618,7 +872,8 @@ class OverlayState:
             return None
         notice, warning = self.device_notices.get(side), self.device_warnings.get(side)
         if notice is not None and (
-                warning is None or self.device_notice_since[side] >= self.device_warning_since[side]):
+                warning is None
+                or self.device_notice_since.get(side, 0.0) >= self.device_warning_since.get(side, 0.0)):
             return notice, self.device_short.get("notice:" + side, notice), False
         if warning is not None:
             return warning, self.device_short.get("warning:" + side, warning), True
@@ -744,6 +999,15 @@ class OverlayState:
                 # broadcast already in flight when the operator clicked.
                 return self
             return replace(self, coach_primary=primary or None)
+        if kind == "levels":
+            return replace(self, level_you=_bars(message.get("interviewer")),
+                           level_them=_bars(message.get("interviewee")))
+        if kind == "segment":
+            caption = _caption(message)
+            if caption is None or any(c.seq == caption.seq for c in self.captions):
+                return self
+            ordered = sorted((*self.captions, caption), key=lambda c: (c.audio_end_s, c.seq))
+            return replace(self, captions=tuple(ordered[-CAPTION_KEEP:]))
         if kind == "server_status":
             # The one message about the CAPTURE, and it was dropped by the
             # catch-all below from the day this surface was written. The phone
@@ -759,10 +1023,30 @@ class OverlayState:
                 status=message.get("status") or STATUS_HEALTHY,
                 status_side=message.get("failed_side"),
                 status_reason=message.get("reason"),
-            )
+            )._settled()
         return self
 
     # --- what the window draws -------------------------------------------
+
+    @property
+    def error_is_failure(self) -> bool:
+        """Whether the idle error is a real failure, drawn red. A cleanly
+        stopped call reports `CLEAN_EXIT_MESSAGE`; drawn red, it read as a
+        crash (UX redesign phase 1)."""
+        return self.error is not None and self.error != CLEAN_EXIT_MESSAGE
+
+    @property
+    def body_kind(self) -> BodyKind:
+        """Which body the live panel draws (spec phase 2, "Body by call type")."""
+        if self.transcript_only:
+            return "transcript"
+        if not self.shows_coaching:
+            return "uncoached"
+        return "general" if self.coach_general else "scripted"
+
+    @property
+    def newest_caption_seq(self) -> "Optional[int]":
+        return self.captions[-1].seq if self.captions else None
 
     @property
     def has_status_line(self) -> bool:
@@ -919,6 +1203,12 @@ class OverlayState:
         """The hide / mute / off row and the skip control: exactly where the
         coaching regions are drawn, and nowhere else."""
         return self.shows_coaching
+
+    @property
+    def can_share_tab(self) -> bool:
+        """`share tab` (2026-12-07): once the interview's server is up -- the
+        socket said hello, so the token is known -- and until stop is pressed."""
+        return self.phase == STATE_RECORDING and self.connected
 
     @property
     def can_skip(self) -> bool:

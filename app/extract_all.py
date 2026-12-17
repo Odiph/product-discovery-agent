@@ -37,7 +37,8 @@ from app.coach import rejection_store as coach_rejection_store
 from app.coach.extract import assemble_extract_request
 from app.session import evidence as evidence_mod
 from app.session import fact_visibility
-from app.session.reader import MalformedRecordError, list_session_ids, read_session
+from app.session.call_kind import interview_ids
+from app.session.reader import MalformedRecordError, read_session
 from app.session.store import SegmentRecord
 
 OK = "extracted"
@@ -110,7 +111,7 @@ def run(args: argparse.Namespace, cfg, extract_session: Callable[..., str],
     pending: "list[tuple[str, int]]" = []
     # Oldest first: imported and live interviews are named by when they took
     # place, so this is the order they happened in.
-    for session_id in reversed(list_session_ids(cfg.sessions_root)):
+    for session_id in reversed(interview_ids(cfg.sessions_root)):
         if session_id.startswith(".") or session_id in done:
             continue
         try:

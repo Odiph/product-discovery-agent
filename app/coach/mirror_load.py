@@ -21,14 +21,15 @@ from app.coach import mirror as mirror_mod
 from app.coach import walked_past
 from app.coach.asked_store import CRITIQUE_DOC_FILENAME
 from app.session import evidence as ev
-from app.session.reader import MalformedRecordError, list_session_ids, read_session
+from app.session.call_kind import interview_ids
+from app.session.reader import MalformedRecordError, read_session
 
 logger = logging.getLogger(__name__)
 
 
 def load(sessions_root: Path) -> mirror_mod.Mirror:
     rows, unreadable = [], []
-    for session_id in list_session_ids(Path(sessions_root)):
+    for session_id in interview_ids(Path(sessions_root)):
         try:
             row = _session(Path(sessions_root) / session_id)
         except Exception as exc:  # noqa: BLE001 -- per-session boundary; see the module docstring

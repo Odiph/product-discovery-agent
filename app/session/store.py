@@ -240,6 +240,8 @@ class SessionStore:
         self._file = open(self._transcript_path, "a", encoding="utf-8")
         self._latencies: dict[str, list[float]] = {}
         self._opened_monotonic = time.monotonic()
+        # Counted from marks.jsonl on the first mark, so a resumed call counts on.
+        self._marks_count: "Optional[int]" = None
         self._fsync_count = 0
         self._resumed = is_resume
         self._seq = 0
@@ -437,6 +439,27 @@ class SessionStore:
             self._write(record)
         logger.debug("event appended seq=%d event=%s speaker=%s", seq, event, speaker)
         return record
+
+    def append_mark(self) -> int:
+        """Appends one marked moment to `marks.jsonl` (UX redesign phase 2)
+        and returns how many the call now has. Same clock as `append_event`,
+        same lock, same flush-then-fsync. Raises `OSError` when the write
+        fails; the caller reports nothing then."""
+        from app.session.marks import MARKS_FILENAME, read_marks
+
+        with self._lock:
+            if self._marks_count is None:
+                self._marks_count = len(read_marks(self._dir))
+            line = json.dumps({
+                "t": round(time.monotonic() - self._opened_monotonic, 3),
+                "written_at": _now_iso(),
+            })
+            with open(self._dir / MARKS_FILENAME, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._marks_count += 1
+            return self._marks_count
 
     def close(self) -> dict:
         """Flush, fsync, and close the transcript file; write the latency

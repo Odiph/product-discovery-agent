@@ -45,6 +45,7 @@ from fastapi.responses import JSONResponse, Response
 
 from app import project_meta
 from app import projects as projects_mod
+from app.session import call_kind
 from app.coach import context as coach_context
 from app.coach import corpus as coach_corpus
 from app.web.author import _FORBIDDEN, _host_header_is_loopback
@@ -169,9 +170,8 @@ def _past_interviews(sessions_root: Path) -> "list[dict[str, Any]]":
     if not sessions_root.is_dir():
         return []
     entries: "list[dict[str, Any]]" = []
-    for entry in sorted(sessions_root.iterdir(), key=lambda item: item.name, reverse=True):
-        if not entry.is_dir():
-            continue
+    # Interviews only, newest first: a transcript-only call (2026-12-07) is not one.
+    for entry in (sessions_root / name for name in call_kind.interview_ids(sessions_root)):
         entries.append(
             {"id": entry.name, "rendered": (entry / RENDERED_TRANSCRIPT_NAME).is_file()}
         )

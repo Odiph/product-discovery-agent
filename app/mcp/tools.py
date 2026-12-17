@@ -1,4 +1,4 @@
-"""The twelve read-only tools, their JSON schemas, and the mapping from this
+"""The thirteen read-only tools, their JSON schemas, and the mapping from this
 project's loaders onto a wire payload.
 
 **This module counts nothing.** `get_standing` and `get_interview_summary`
@@ -64,8 +64,11 @@ from app.mcp import synthesis as synthesis_mod
 from app.coach import ost as ost_mod
 from app.coach import themes as themes_mod
 from app import session_reminders
+from app.coach import walked_past
+from app.session import call_kind
 from app.session import fact_visibility
 from app.session import reader as session_reader
+from app.session.marks import read_marks
 
 # --- the seam this cut deliberately left open, now closed -----------------------------
 #
@@ -412,7 +415,7 @@ def _next_step(path: str, *, repo_root: "Optional[Path]") -> "Optional[str]":
     except projects_mod.ProjectPathError:
         return HINT_OUTSIDE_PROJECTS
     try:
-        sessions = session_reader.list_session_ids(paths.sessions_root) if paths.sessions_root.is_dir() else ()
+        sessions = call_kind.interview_ids(paths.sessions_root) if paths.sessions_root.is_dir() else ()
     except OSError:
         sessions = ()
     if not sessions:
@@ -550,11 +553,111 @@ def list_interviews(arguments: "Mapping[str, Any]", *, repo_root: "Optional[Path
 def _session_dirs(node) -> "list[Path]":
     if not node.sessions_root.is_dir():
         return []
-    return [
-        entry
-        for entry in sorted(node.sessions_root.iterdir(), key=lambda item: item.name)
-        if entry.is_dir()
-    ]
+    # Interviews only: a transcript-only call (2026-12-07) is read by
+    # `get_transcript` and by nothing else here.
+    return [node.sessions_root / name for name in sorted(call_kind.interview_ids(node.sessions_root))]
+
+
+# --- get_transcript (2026-12-07) ------------------------------------------------------
+
+# What a marked moment looks like among the turns (UX redesign phase 2).
+MARKER = "\u2605"
+#
+# The ONE tool here that returns call speech, and deliberately so: a call the
+# operator started as "transcript only" (a sales or partner call) exists to be
+# read from Claude Code. An interview crosses ONLY from a project whose
+# `project.json` declares `"agent_transcripts": true` (2026-12-15, owner
+# decision, `project_meta.agent_transcripts`). Either way the id is checked for
+# membership of the allowed ids BEFORE any path is built from it, so an
+# interview id (not opted in), an unknown id and a traversal all get the same
+# refusal.
+
+_TRANSCRIPT_ARGUMENTS = frozenset({"project", "session_id"})
+NO_TRANSCRIPT_CALL = "no transcript-only call with that id in this project"
+NO_CALL = "no call with that id in this project"
+KIND_INTERVIEW = "interview"
+KIND_TRANSCRIPT = "transcript"
+
+
+def _readable_calls(paths) -> "dict[str, str]":
+    """Session id -> kind, for every call this project lets `get_transcript` read."""
+    calls = {sid: KIND_TRANSCRIPT for sid in call_kind.transcript_only_ids(paths.sessions_root)}
+    if project_meta_mod.agent_transcripts(paths.node_dir):
+        calls.update({sid: KIND_INTERVIEW for sid in call_kind.interview_ids(paths.sessions_root)})
+    return dict(sorted(calls.items()))
+
+
+def get_transcript(arguments: "Mapping[str, Any]", *, repo_root: "Optional[Path]") -> "dict[str, Any]":
+    unexpected = set(arguments) - _TRANSCRIPT_ARGUMENTS
+    if unexpected:
+        raise ToolArgumentError(f"unknown argument(s) {sorted(unexpected)} for get_transcript")
+    paths = _require_project(arguments, repo_root=repo_root)
+    calls = _readable_calls(paths)
+    if "session_id" not in arguments:
+        return {"project": paths.path,
+                "calls": [{**_call_entry(paths.sessions_root / sid), "kind": kind} for sid, kind in calls.items()]}
+    session_id = arguments["session_id"]
+    if not isinstance(session_id, str) or session_id not in calls:
+        opted_in = project_meta_mod.agent_transcripts(paths.node_dir)
+        raise ToolArgumentError(NO_CALL if opted_in else NO_TRANSCRIPT_CALL)
+    result = session_reader.read_session(paths.sessions_root / session_id)
+    return {
+        "project": paths.path,
+        "call": {
+            "session_id": session_id,
+            "kind": calls[session_id],
+            "started_at": result.metadata.get("started_at"),
+            "turns": _spoken_turns(result.records, marks=read_marks(paths.sessions_root / session_id)),
+        },
+    }
+
+
+def _spoken_turns(records, *, marks: "tuple[float, ...]" = ()) -> "list[dict[str, Any]]":
+    """Segments in SPEECH order, merged into speaker turns. Ordered on
+    `audio_end_s` (render's session-time key), never on `seq`: the two
+    streams' workers finish at different times, so write order is not speech
+    order. `seq` only breaks ties; a segment with no usable end time sorts last.
+
+    A marked moment (UX redesign phase 2) is an entry `{"marker": "\u2605",
+    "at_s": t}` where it was made, and a turn never merges across it."""
+    def _end(record) -> float:
+        value = record.get("audio_end_s")
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else float("inf")
+
+    segments = sorted(
+        (r for r in records if isinstance(r, Mapping) and r.get("kind") == "segment"
+         and isinstance(r.get("seq"), int) and not isinstance(r.get("seq"), bool)
+         and r.get("speaker") in (walked_past.INTERVIEWER, walked_past.INTERVIEWEE)
+         and isinstance(r.get("text"), str) and r["text"].strip()),
+        key=lambda r: (_end(r), r["seq"]),
+    )
+    turns: "list[dict[str, Any]]" = []
+    pending = sorted(marks)
+    for segment in segments:
+        while pending and pending[0] < _end(segment):
+            turns.append({"marker": MARKER, "at_s": pending.pop(0)})
+        text = segment["text"].strip()
+        if turns and turns[-1].get("speaker") == segment["speaker"]:
+            turns[-1] = {"speaker": segment["speaker"], "text": f"{turns[-1]['text']} {text}"}
+        else:
+            turns.append({"speaker": segment["speaker"], "text": text})
+    turns.extend({"marker": MARKER, "at_s": t} for t in pending)
+    return turns
+
+
+def _call_entry(session_dir: Path) -> "dict[str, Any]":
+    try:
+        result = session_reader.read_session(session_dir)
+    except Exception as exc:  # noqa: BLE001 -- one bad call must not hide the rest
+        return {"session_id": session_dir.name, "error": _describe(exc)}
+    ends = [float(r["audio_end_s"]) for r in result.records_of_kind("segment")
+            if isinstance(r.get("audio_end_s"), (int, float)) and not isinstance(r.get("audio_end_s"), bool)]
+    return {
+        "session_id": session_dir.name,
+        "started_at": result.metadata.get("started_at"),
+        "closed": result.closed,
+        "duration_s": max(ends) if ends else 0.0,
+    }
 
 
 # --- get_facts ------------------------------------------------------------------------
@@ -727,7 +830,7 @@ def get_interview_summary(
     found_at: "list[dict[str, Any]]" = []
     for node in nodes:
         session_dir = node.sessions_root / session_id
-        if not session_dir.is_dir():
+        if not session_dir.is_dir() or call_kind.session_is_transcript_only(session_dir):
             continue
         try:
             result = session_reader.read_session(session_dir)
@@ -1109,6 +1212,27 @@ _TOOL_ORDER: "tuple[tuple[str, str, dict[str, Any], Callable[..., dict[str, Any]
             "additionalProperties": False,
         },
         get_synthesis,
+    ),
+    (
+        "get_transcript",
+        "Call transcripts: list a project's calls, or read one call's speaker turns in speech "
+        "order. Serves transcript-only calls (sales, partner and other non-interview calls recorded "
+        "with the overlay's 'Just transcript'), and a project's interviews too ONLY when its "
+        "project.json declares \"agent_transcripts\": true. Each call carries its kind "
+        "('transcript' or 'interview') and whether it closed cleanly.",
+        {
+            "type": "object",
+            "properties": {
+                "project": _project_argument(_PROJECT_DESCRIPTION),
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional. A call id from this tool's own list; omit it to list the calls.",
+                },
+            },
+            "required": ["project"],
+            "additionalProperties": False,
+        },
+        get_transcript,
     ),
 )
 

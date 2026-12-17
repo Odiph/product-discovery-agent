@@ -38,6 +38,7 @@ from typing import Any, Optional, Sequence
 from app.coach import coverage_report, prep_load
 from app.coach.skips import skipped_question_ids
 from app.coach.context import load_survey
+from app.session import call_kind
 from app.session.reader import read_session
 
 logger = logging.getLogger(__name__)
@@ -79,9 +80,8 @@ def _read_sessions(
     skipped: "dict[str, tuple[str, ...]]" = {}
     if not sessions_root.is_dir():
         return live, other, skipped
-    for session_dir in sorted(sessions_root.iterdir()):
-        if not session_dir.is_dir():
-            continue
+    # Interviews only: a transcript-only call (2026-12-07) is not counted.
+    for session_dir in (sessions_root / name for name in sorted(call_kind.interview_ids(sessions_root))):
         try:
             read = read_session(session_dir)
         except Exception as exc:  # noqa: BLE001

@@ -10,119 +10,84 @@ places has to be named here or the two drift.
 
 from __future__ import annotations
 
+import logging
 import time
 import tkinter as tk
 from typing import Any, Callable, Optional, Sequence
 
-from app.config import VENV_PYTHON
-from app.device_words import DEVICE_WRAP_PX
+from app.overlay import call_done_view, picker_view, recording_view
+from app.overlay import sound_settings as sound_settings_mod
 from app.overlay.floater_model import (
-    COACH_BLINK_S,
-    HEALTH_BAD,
-    HEALTH_OK,
-    HEALTH_WARN,
-    floater_view,
     is_click,
     on_a_monitor as _on_a_monitor,
     snap,
 )
+from app.overlay.visibility import bring_on_screen, monitor_work_areas, parse_position
 from app.overlay.model import (
-    COACH_GENERAL_OFF_HINT,
-    COACH_GENERAL_TAG,
     HINT_VISIBLE_MS,
-    MARK_ASKED_TEXT,
-    RECORD_ONLY_HINT_TEXT,
-    RECORD_ONLY_TEXT,
-    MIC_OFF_HINT,
-    MIC_ON_HINT,
     QUIT_CONFIRM_NO,
     QUIT_CONFIRM_TEXT,
     QUIT_CONFIRM_YES,
     QUIT_WHILE_RECORDING_HINT_TEXT,
-    RECORD_HINT_TEXT,
-    STOP_HINT_TEXT,
+    STATE_CALL_DONE,
+    STATE_NEW_PROJECT,
+    STATE_PICKING,
     OverlayState,
-    format_elapsed,
     quit_is_allowed,
 )
 
-# 0.85, not lower. Below about 0.8 the white text starts picking up whatever
-# is behind it and the panel stops being readable at a glance, which is the
-# only thing this surface is for.
-WINDOW_ALPHA = 0.85
+from app.overlay.hold import Hold
+from app.overlay.hold_control import HoldControls
+from app.overlay.panel_menu import panel_menu
+from app.overlay.picker_model import PickerRow
+from app.overlay.picker_prefs import CALL_INTERVIEW
+from app.overlay.theme import (  # noqa: F401 -- re-exported: tests read window.BG etc.
+    WINDOW_ALPHA,
+    BG,
+    BG_PANEL,
+    BG_BUTTON,
+    FG,
+    FG_DIM,
+    ACCENT,
+    ACCENT_COACH,
+    ACCENT_HINT,
+    ACCENT_OK,
+    FOLD_GLYPH,
+    FLOATER_NAME,
+    COVERAGE_CELLS,
+    EXPANDED_SCALE,
+    FONT_LABEL,
+    FONT_BODY,
+    FONT_QUESTION,
+    FONT_TIMER,
+    FONT_RECORD,
+    FONT_TITLE,
+    FONT_GLYPH,
+    FRAME_PX,
+    PAD,
+    WRAP_PX,
+    IDLE_WIDTH,
+    RECORDING_WIDTH,
+)
 
-# The greys are WARM (a red-ish channel bias), not the neutral near-blacks
-# they replaced. Over a video call -- which is what is behind this window --
-# a neutral grey at 0.85 alpha picks up the blue of a screen-lit face and
-# reads slightly cold and clinical; the warm steps sit against skin tones
-# instead of competing with them.
-BG = "#1f1e1d"
-BG_PANEL = "#2b2a28"
-# One step lighter than the panels, so the only control on the idle surface
-# reads as raised rather than as another region of text.
-BG_BUTTON = "#3d3c39"
-FG = "#faf9f5"
-FG_DIM = "#a8a49b"
+logger = logging.getLogger(__name__)
 
-# THREE accents, three meanings, and they must not be confusable at a glance
-# on a translucent surface. The split is the same one this file has always
-# made; only the values moved.
-ACCENT = "#e5484d"      # the recording dot, and only that
-# Clay. The coach's own colour, and the one thing on this surface that is
-# meant to look like it comes from somewhere.
-ACCENT_COACH = "#d97757"
-# Hints are instructions, not errors. This used to be amber, which sat close
-# enough to the clay above that a hint and a coach line could be taken for
-# each other on a translucent panel at arm's length -- so it is pushed toward
-# gold, away from the clay's red, while staying clearly not-red.
-ACCENT_HINT = "#e3b341"
-# The floater's "all healthy" light. The only green on this surface, and only on the
-# pill: the full panel draws nothing at all when things are fine.
-ACCENT_OK = "#46a758"
-
-# The floater (2026-12-06). The control that folds the panel into it, and the
-# name its spot is remembered under.
-FOLD_GLYPH = "\u2581"
-FLOATER_NAME = "floater"
-# At most 8 cells, 3px each: the bar sits in the NEXT QUESTION header beside
-# skip, undo and asked, and must not be what widens the panel (review 2026-12-06).
-COVERAGE_CELLS = 8
-
-# What "bigger" means. 1.6 rather than a timid 1.25: the reason to enlarge
-# this window is that a suggestion could not be read at a glance mid-sentence,
-# and a size bump too small to fix that is worse than none -- it costs the
-# screen space without buying the legibility.
-EXPANDED_SCALE = 1.6
-
-FONT_LABEL = ("Segoe UI", 8, "bold")
-FONT_BODY = ("Segoe UI", 13)
-FONT_QUESTION = ("Segoe UI", 15, "bold")
-FONT_TIMER = ("Consolas", 12, "bold")
-# The idle control carries the whole surface; letter-spacing is not available
-# in tkinter, so weight and size do the work instead. Consolas bold since the
-# arcade look (2026-12-06): it is the banner's type.
-FONT_RECORD = ("Consolas", 12, "bold")
-# Section titles and the controls' own words (REC, STOP, NEXT QUESTION, COACH):
-# the banner's Consolas bold. Only titles: every sentence read mid-call (the
-# question, the coach line, hints, status) stays Segoe UI, which reads faster.
-FONT_TITLE = ("Consolas", 9, "bold")
-# The chrome glyphs (fold, size) are in neither Segoe UI nor Consolas, and Tk
-# does not fall back for them: they drew as boxes with an X (2026-12-06).
-FONT_GLYPH = ("Segoe UI Symbol", 9)
-# The panel's frame, the banner's own.
-FRAME_PX = 2
-
-# Between the two gestures on the idle sub-label. A middle dot rather than a
-# comma: they are two independent instructions, not a list.
-IDLE_GESTURE_SEPARATOR = "   ·   "
-
-PAD = 12
-WRAP_PX = 380
-IDLE_WIDTH = 260
-RECORDING_WIDTH = 420
+# How often a shown overlay checks it is still on a monitor (`watch_visibility`).
+VISIBILITY_CHECK_MS = 2000
+# Checks skipped for a press in progress before checking anyway (10s).
+VISIBILITY_MAX_SKIPS = 5
 
 
-class OverlayWindow:
+
+
+def _position_of(root: Any) -> "Optional[tuple[int, int]]":
+    try:
+        return parse_position(root.geometry())
+    except Exception:  # noqa: BLE001 -- a headless/fake root need not have it
+        return None
+
+
+class OverlayWindow(HoldControls):
     """Owns the tkinter root and redraws it from an `OverlayState`.
 
     Every callback is injected. The window never starts a recording, never
@@ -134,14 +99,33 @@ class OverlayWindow:
         self,
         *,
         on_record_pressed: "Callable[[], None]",
-        on_project_chosen: "Callable[..., None]",
         on_stop_pressed: "Callable[[], None]",
+        on_row_selected: "Callable[[str], None]" = lambda _path: None,
+        on_call_type_selected: "Callable[[str], None]" = lambda _kind: None,
+        on_show_demos_toggled: "Callable[[], None]" = lambda: None,
+        on_start_held: "Callable[[], None]" = lambda: None,
+        on_picker_cancelled: "Callable[[], None]" = lambda: None,
+        on_new_project_requested: "Callable[[], None]" = lambda: None,
+        on_new_project_submitted: "Callable[[str, str], None]" = lambda _name, _outcome: None,
+        on_new_project_cancelled: "Callable[[], None]" = lambda: None,
+        on_copy_debrief: "Callable[[], None]" = lambda: None,
+        on_file_under: "Callable[[], None]" = lambda: None,
+        on_file_here: "Callable[[], None]" = lambda: None,
+        on_card_new_call: "Callable[[], None]" = lambda: None,
+        on_card_close: "Callable[[], None]" = lambda: None,
         on_mic_toggled: "Callable[[], None]" = lambda: None,
         on_coach_mode: "Callable[[str], None]" = lambda _mode: None,
         on_coach_hide: "Callable[[], None]" = lambda: None,
         on_skip: "Callable[[], None]" = lambda: None,
         on_undo_skip: "Callable[[], None]" = lambda: None,
         on_mark_asked: "Callable[[], None]" = lambda: None,
+        on_share_tab: "Callable[[], None]" = lambda: None,
+        on_mark: "Callable[[], None]" = lambda: None,
+        on_card_dismissed: "Callable[[str], None]" = lambda _key: None,
+        on_sound_settings: "Callable[[], None]" = sound_settings_mod.open_settings,
+        sound_settings: "Optional[bool]" = None,
+        captions_folded: "Callable[[str], bool]" = lambda kind: kind == "general",
+        on_captions_folded: "Callable[[str, bool], None]" = lambda _kind, _folded: None,
         on_quit: "Callable[[], None]",
         on_hide: "Optional[Callable[[], None]]" = None,
         on_quit_confirmed: "Callable[[], None]" = lambda: None,
@@ -150,6 +134,7 @@ class OverlayWindow:
         position_memory: "Optional[Any]" = None,
         clock: "Callable[[], float]" = time.monotonic,
         on_a_monitor: "Callable[[int, int], bool]" = _on_a_monitor,
+        monitor_areas: "Callable[[], Any]" = monitor_work_areas,
     ) -> None:
         self._on_quit_confirmed = on_quit_confirmed
         self._on_quit_cancelled = on_quit_cancelled
@@ -158,7 +143,20 @@ class OverlayWindow:
         # capture tool), Escape still closes the overlay as before.
         self._on_hide = on_hide
         self._on_record_pressed = on_record_pressed
-        self._on_project_chosen = on_project_chosen
+        self._on_row_selected = on_row_selected
+        self._on_call_type_selected = on_call_type_selected
+        self._on_show_demos_toggled = on_show_demos_toggled
+        self._on_start_held = on_start_held
+        self._on_picker_cancelled = on_picker_cancelled
+        self._on_new_project_requested = on_new_project_requested
+        self._on_new_project_submitted = on_new_project_submitted
+        self._on_new_project_cancelled = on_new_project_cancelled
+        self._on_copy_debrief = on_copy_debrief
+        self._on_file_under = on_file_under
+        self._on_file_here = on_file_here
+        self._on_card_new_call = on_card_new_call
+        self._on_card_close = on_card_close
+        self._picker_mode = "start"
         self._on_stop_pressed = on_stop_pressed
         self._on_mic_toggled = on_mic_toggled
         self._on_coach_mode = on_coach_mode
@@ -166,6 +164,14 @@ class OverlayWindow:
         self._on_skip = on_skip
         self._on_undo_skip = on_undo_skip
         self._on_mark_asked = on_mark_asked
+        self._on_share_tab = on_share_tab
+        self._on_mark = on_mark
+        self._on_card_dismissed = on_card_dismissed
+        self._on_sound_settings = on_sound_settings
+        # Whether this OS can open its sound settings: the cards' fix link.
+        self.sound_settings = sound_settings_mod.supported() if sound_settings is None else sound_settings
+        self.captions_folded = captions_folded
+        self._on_captions_folded = on_captions_folded
         self._on_quit = on_quit
 
         self.root = root if root is not None else tk.Tk()
@@ -193,11 +199,26 @@ class OverlayWindow:
         # own state can see.
         self._expanded = False
 
-        self._projects: "tuple[str, ...]" = ()
-        # There is NO pre-flight capture-mode state here any more -- see
-        # `_draw_picking` for why the checkbox that used to live above the
-        # project list was removed. The microphone has exactly one control now,
-        # and it is on the recording panel (`_draw_microphone`).
+        # What the picker draws, as the controller last set it. There is NO
+        # pre-flight capture-mode state here: see `_draw_picking`.
+        self._rows: "tuple[PickerRow, ...]" = ()
+        self._selected: "Optional[str]" = None
+        self._call_type = CALL_INTERVIEW
+        self._show_demos = False
+        # The new-project form's text. On the window, not in the widgets, so
+        # a refused name (which redraws the form) keeps what was typed.
+        self._name_var = tk.StringVar(master=self.root)
+        self._outcome_var = tk.StringVar(master=self.root)
+        # The one control being held, if any (`_arm_hold`). While it is held
+        # the window does not redraw: a redraw would destroy the control under
+        # the pointer, and its release would be lost.
+        self._hold = Hold()
+        self._hold_key: "Optional[str]" = None
+        self._hold_action: "Optional[Callable[[], None]]" = None
+        self._hold_hint: "Optional[str]" = None
+        self._hold_job: "Optional[Any]" = None
+        self._hold_fills: "dict[str, Any]" = {}
+        self._pending_state: "Optional[OverlayState]" = None
         self._state = OverlayState()
         self._hint: "Optional[str]" = None
         self._hint_job: "Optional[Any]" = None
@@ -210,11 +231,9 @@ class OverlayWindow:
         self._positions = position_memory
         self._clock = clock
         self._on_a_monitor = on_a_monitor
+        self._monitor_areas = monitor_areas
         self._panel_at: "Optional[tuple[int, int]]" = None
         self._press_at: "Optional[tuple[int, int]]" = None
-        self._coach_seen: "Optional[str]" = None
-        self._coach_since = 0.0
-        self.coach_dot_colour: "Optional[str]" = None
 
     # --- window chrome ----------------------------------------------------
 
@@ -238,6 +257,8 @@ class OverlayWindow:
         # Ctrl+Escape is also the Windows Start-menu hotkey and may never
         # reach this window; Ctrl+Q always does.
         self.root.bind("<Control-q>", self._ctrl_q_pressed)
+        # Switching away mid-hold must not complete it unseen.
+        self.root.bind("<FocusOut>", lambda _event: self._hold_release(hint=False))
 
     def _ctrl_q_pressed(self, _event: Any = None) -> None:
         """Quits, but never mid-interview: Ctrl+Q is a reflex keystroke aimed at
@@ -262,12 +283,17 @@ class OverlayWindow:
             return
         self._show_hint(QUIT_WHILE_RECORDING_HINT_TEXT)
 
+    def show_hint(self, text: str) -> None:
+        """A momentary line from the controller ("Just transcript needs a
+        project"), drawn like a gesture hint."""
+        self._show_hint(text)
+
     def _show_hint(self, text: str) -> None:
         """Say what the gesture wanted, briefly.
 
-        An unmodified click on a Ctrl-guarded control does nothing, and a
-        control that does nothing reads as a broken one. Showing what was
-        expected teaches the gesture once instead of every time."""
+        A click on a held control does nothing, and a control that does
+        nothing reads as a broken one. Showing what was expected teaches the
+        gesture once instead of every time."""
         self._hint = text
         self.render(self._state)
         after = getattr(self.root, "after", None)
@@ -285,17 +311,6 @@ class OverlayWindow:
         self._hint = None
         self.render(self._state)
 
-    def _arm(self, widget: Any, action: "Callable[[], None]", hint: str) -> None:
-        """Binds a control so it fires only with Ctrl held.
-
-        Two bindings, not one binding that inspects `event.state`: tkinter
-        dispatches the most specific pattern, so a Ctrl+click fires ONLY the
-        Control binding and never both. Reading the modifier bit by hand would
-        have to get that mutual exclusion right itself, and would encode
-        0x0004 in a place nobody would think to check."""
-        widget.bind("<Control-Button-1>", lambda _e: action())
-        widget.bind("<Button-1>", lambda _e: self._show_hint(hint))
-
     def _remember_drag_origin(self, event: Any) -> None:
         self._drag_origin = (event.x_root, event.y_root)
         self._press_at = (event.x_root, event.y_root)
@@ -305,6 +320,8 @@ class OverlayWindow:
         nearest edge and is remembered. Anywhere else: nothing."""
         press, self._press_at = self._press_at, None
         if not self.floating or press is None:
+            if press is not None:
+                self.ensure_visible()  # the end of a panel drag (2026-12-17)
             return
         if is_click(event.x_root - press[0], event.y_root - press[1]):
             self.unfold()
@@ -313,8 +330,9 @@ class OverlayWindow:
         x, y = snap(self.root.winfo_x(), self.root.winfo_y(), self.root.winfo_width(),
                     self.root.winfo_height(), self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         self.root.geometry(f"+{x}+{y}")
+        self.ensure_visible()
         if self._positions is not None:
-            self._positions.remember(FLOATER_NAME, (x, y))
+            self._positions.remember(FLOATER_NAME, _position_of(self.root) or (x, y))
 
     # --- the floater --------------------------------------------------------
 
@@ -336,6 +354,7 @@ class OverlayWindow:
         x, y = remembered if remembered is not None else (panel_x + panel_w - width, panel_y)
         x, y = snap(x, y, width, height, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         self.root.geometry(f"+{x}+{y}")
+        self.ensure_visible()
         return "break"
 
     def unfold(self) -> None:
@@ -352,6 +371,7 @@ class OverlayWindow:
             self._unfolding = False
         if self._panel_at is not None:
             self.root.geometry(f"+{self._panel_at[0]}+{self._panel_at[1]}")
+        self.ensure_visible()
 
     def _refit(self) -> None:
         # See `_toggle_size`: an overrideredirect window keeps its old size
@@ -362,53 +382,13 @@ class OverlayWindow:
             pass
         self.render(self._state)
 
-    def _coach_colour(self, view: Any) -> str:
-        if not view.coach_lit:
-            self._coach_seen = None
-            return BG_BUTTON
-        now = self._clock()
-        if self._state.coach_primary != self._coach_seen:
-            self._coach_seen, self._coach_since = self._state.coach_primary, now
-        age = now - self._coach_since
-        if age < COACH_BLINK_S and int(age) % 2 == 1:
-            return BG_BUTTON
-        return ACCENT_COACH
-
     def _draw_floater(self, state: OverlayState) -> None:
-        """The pill: record dot and timer, one health light and its word, the
-        coverage bar, the coach dot. Nothing on it is a control: a click
-        anywhere opens the panel, a drag moves it."""
-        view = floater_view(state)
-        light = {HEALTH_OK: ACCENT_OK, HEALTH_WARN: ACCENT_HINT, HEALTH_BAD: ACCENT}.get(view.health, FG_DIM)
-        pill = tk.Frame(self._body, bg=BG, highlightthickness=2, highlightbackground=BG_BUTTON,
-                        highlightcolor=BG_BUTTON, cursor="hand2")
-        pill.pack()
-        row = tk.Frame(pill, bg=BG)
-        row.pack(padx=8, pady=4)
-        self._label(row, "●", font=FONT_LABEL, fg=ACCENT).pack(side="left", padx=(0, 4))
-        self._label(row, view.timer, font=FONT_TIMER, fg=FG).pack(side="left", padx=(0, 10))
-        self._label(row, "■", font=FONT_LABEL, fg=light).pack(side="left", padx=(0, 4))
-        self._label(row, view.word, font=FONT_LABEL, fg=light).pack(side="left", padx=(0, 10))
-        if view.coverage is not None:
-            self._coverage_bar(row, *view.coverage, bg=BG).pack(side="left", padx=(0, 10))
-        self.coach_dot_colour = self._coach_colour(view)
-        self._label(row, "●", font=FONT_LABEL, fg=self.coach_dot_colour).pack(side="left")
-
-    def _coverage_bar(self, parent: Any, asked: int, total: int, *, bg: str,
-                      cells: int = COVERAGE_CELLS, cell_px: int = 3, height: int = 8) -> Any:
-        """The banner's segmented bar, in small: `asked` of `total`, in clay."""
-        count = max(1, min(total, cells))
-        lit = round(count * asked / total) if total else 0
-        gap = 2
-        canvas = tk.Canvas(parent, width=count * (cell_px + gap) - gap, height=height, bg=bg,
-                           highlightthickness=0, borderwidth=0)
-        for i in range(count):
-            x0 = i * (cell_px + gap)
-            canvas.create_rectangle(x0, 0, x0 + cell_px, height, width=0,
-                                    fill=ACCENT_COACH if i < lit else BG_BUTTON)
-        return canvas
+        recording_view.draw_floater(self, state)
 
     def _drag(self, event: Any) -> None:
+        # Selecting text in a new-project field is not a window drag.
+        if getattr(event.widget, "winfo_class", lambda: "")() == "Entry":
+            return
         start_x, start_y = self._drag_origin
         dx, dy = event.x_root - start_x, event.y_root - start_y
         self.root.geometry(f"+{self.root.winfo_x() + dx}+{self.root.winfo_y() + dy}")
@@ -420,6 +400,37 @@ class OverlayWindow:
         self.root.lift()
         self.root.attributes("-topmost", True)
         self.root.focus_force()
+        self.ensure_visible()
+
+    def ensure_visible(self) -> bool:
+        """Moves the window back onto a monitor if the part you grab is off
+        every one (`visibility.keep_visible`); True when it moved. Never
+        raises: it runs from timers and placement paths that must not fail."""
+        try:
+            return bring_on_screen(self.root, self._monitor_areas)
+        except Exception as exc:  # noqa: BLE001 -- see the docstring
+            logger.warning("keeping the overlay on screen failed error_type=%s", type(exc).__name__)
+            return False
+
+    def watch_visibility(self) -> None:
+        """Every VISIBILITY_CHECK_MS while shown, `ensure_visible`: catches a
+        monitor unplugged or a resolution change mid-call. Skipped while hidden
+        and during a press, so a drag in progress is never yanked -- but only
+        for VISIBILITY_MAX_SKIPS checks: a release that never arrived (its
+        widget redrawn away) must not switch the watch off for good."""
+        skipped = [0]
+
+        def _check() -> None:
+            try:
+                pressing = self._press_at is not None and skipped[0] < VISIBILITY_MAX_SKIPS
+                skipped[0] = skipped[0] + 1 if pressing else 0
+                if not pressing and self.root.winfo_viewable():
+                    self.ensure_visible()
+            except Exception as exc:  # noqa: BLE001 -- the watch must keep watching
+                logger.warning("visibility check failed error_type=%s", type(exc).__name__)
+            self.root.after(VISIBILITY_CHECK_MS, _check)
+
+        self.root.after(VISIBILITY_CHECK_MS, _check)
 
     def hide(self) -> None:
         """Into the tray: the window goes, the process and the tray icon stay."""
@@ -432,18 +443,35 @@ class OverlayWindow:
         screen_w = self.root.winfo_screenwidth()
         width = self.root.winfo_width()
         self.root.geometry(f"+{screen_w - width - margin}+{margin}")
+        self.ensure_visible()
 
     # --- drawing ----------------------------------------------------------
 
-    def set_projects(self, projects: "Sequence[str]") -> None:
-        self._projects = tuple(projects)
+    def set_picker(self, rows: "Sequence[PickerRow]", selected: "Optional[str]", call_type: str,
+                   show_demos: bool = False, mode: str = "start") -> None:
+        self._picker_mode = mode
+        self._rows = tuple(rows)
+        self._selected = selected
+        self._call_type = call_type
+        self._show_demos = show_demos
 
     def render(self, state: OverlayState) -> None:
+        if self._hold_key is not None:
+            # Drawn on release (`_end_hold`): see `_hold` in __init__.
+            self._pending_state = state
+            self._state = state
+            return
+        if state.phase == STATE_NEW_PROJECT and self._state.phase != STATE_NEW_PROJECT:
+            # Opening the form starts it empty; a redraw while on it keeps the text.
+            self._name_var.set("")
+            self._outcome_var.set("")
         self._state = state
+        self._hold_fills = {}
         keep_edge = not self.floating and not getattr(self, "_unfolding", False)
         right_edge = self._right_edge() if keep_edge else None
         for child in self._body.winfo_children():
             child.destroy()
+        unfolded = False
         if self.floating and (state.phase not in ("recording", "stopping") or state.quit_confirming):
             # The pill exists only while recording: the end of one, however it
             # ended, brings the panel back where it was. So does the tray's
@@ -455,17 +483,26 @@ class OverlayWindow:
                     self.root.geometry(f"+{self._panel_at[0]}+{self._panel_at[1]}")
             except Exception:  # noqa: BLE001 -- a headless/fake root need not have it
                 pass
+            unfolded = True
         if self.floating:
             self._draw_floater(state)
         elif state.phase == "recording" or state.phase == "stopping":
-            self._draw_recording(state)
-        elif state.phase == "picking":
+            recording_view.draw_recording(self, state)
+        elif state.phase == STATE_PICKING:
             self._draw_picking()
+        elif state.phase == STATE_NEW_PROJECT:
+            picker_view.draw_new_project(self, state, self._name_var, self._outcome_var)
+        elif state.phase == STATE_CALL_DONE:
+            call_done_view.draw_call_done(self, state)
         else:
             self._draw_idle(state)
         self.root.update_idletasks()
         if right_edge is not None and not self.floating:
             self._keep_right_edge(right_edge)
+        if unfolded:
+            # The panel back from the pill: its old spot may be off screen
+            # now, and the tray's quit question is drawn on it (2026-12-17).
+            self.ensure_visible()
 
     def _right_edge(self) -> "Optional[int]":
         """Where the panel's right edge is, when the panel sits on the right
@@ -569,29 +606,24 @@ class OverlayWindow:
         inner = tk.Frame(button, bg=BG_BUTTON)
         inner.pack(fill="x", padx=10, pady=8)
         self._label(inner, "●", font=self._f(FONT_RECORD), fg=ACCENT, bg=BG_BUTTON).pack(side="left", padx=(0, 8))
-        self._label(inner, "START RECORDING", font=self._f(FONT_RECORD), fg=FG, bg=BG_BUTTON).pack(side="left")
+        self._label(inner, "NEW CALL", font=self._f(FONT_RECORD), fg=FG, bg=BG_BUTTON).pack(side="left")
 
-        # Armed on every part of the block, so the whole thing is the target
-        # rather than the exact glyph. Still never on `self._body`: a drag
-        # that begins on the background must not be able to start an
-        # interview, and repositioning the window is the commonest gesture
-        # here.
+        # A plain click (UX redesign phase 1): it only opens the picker, and
+        # starting is the held button there. On every part of the block, so
+        # the whole thing is the target rather than the exact glyph; never on
+        # `self._body`, where a drag begins.
         for widget in (button, inner, *inner.winfo_children()):
-            self._arm(widget, self._on_record_pressed, RECORD_HINT_TEXT)
+            widget.bind("<Button-1>", lambda _e: self._on_record_pressed())
 
-        # Both gestures the idle surface has, said out loud. `overrideredirect`
-        # removed the title bar and with it the close button, so Escape is the
-        # ONLY way to dismiss this window -- and until this line it appeared
-        # nowhere on screen. Shown ONLY here: `quit_is_allowed` refuses a bare
-        # Escape while an interview is live, and advertising a key that will
-        # refuse is worse than saying nothing.
-        #
-        # A label, never a button. A click target that closes the overlay would
-        # sit beside the Ctrl-guarded record control, and the whole point of
-        # that guard is that a stray click near this window costs nothing.
+        # `overrideredirect` removed the title bar and with it the close
+        # button, so Escape is the ONLY way to dismiss this window: said out
+        # loud. Shown ONLY here: `quit_is_allowed` refuses a bare Escape while
+        # an interview is live, and advertising a key that will refuse is worse
+        # than saying nothing. A label, never a button: a stray click near
+        # this window must cost nothing.
         self._label(
             self._body,
-            f"hold Ctrl and click{IDLE_GESTURE_SEPARATOR}Esc to {'hide' if self._on_hide else 'close'}",
+            f"Esc to {'hide' if self._on_hide else 'close'}",
             font=self._f(FONT_LABEL), fg=FG_DIM,
         ).pack(fill="x", padx=PAD, pady=(0, PAD if not state.error else 6))
 
@@ -602,8 +634,12 @@ class OverlayWindow:
             # which must still be on screen whenever the operator next looks
             # at the window. Two different colours for a persistent warning
             # and a momentary nudge, on purpose.
+            #
+            # A clean stop ("closed") is not a failure, and is drawn dim (UX
+            # redesign phase 1: drawn red, it read as a crash).
             self._label(
-                self._body, state.error, font=self._f(FONT_LABEL), fg=ACCENT, wraplength=self._px(IDLE_WIDTH),
+                self._body, state.error, font=self._f(FONT_LABEL),
+                fg=ACCENT if state.error_is_failure else FG_DIM, wraplength=self._px(IDLE_WIDTH),
             ).pack(fill="x", padx=PAD, pady=(0, PAD))
         # A `failed` status that arrives late (the socket outliving the run)
         # is still worth showing here. It costs one call and no state-machine
@@ -640,115 +676,25 @@ class OverlayWindow:
         ).pack(fill="x", padx=PAD, pady=(0, PAD))
 
     def _draw_picking(self) -> None:
-        """The project list, and NOTHING above it but its own heading.
+        """The NEW CALL picker (`picker_view.draw_picker`).
 
-        **A "system audio only -- no microphone" checkbox used to sit here, and
-        removing it is the point of this comment.** It worked exactly as built.
-        The operator missed it on two consecutive recordings anyway and shipped
-        67% speaker bleed both times, which is what produced `_draw_microphone`
-        on the recording panel.
+        **A "system audio only -- no microphone" checkbox used to sit here.**
+        It worked exactly as built, and the operator missed it on two
+        consecutive recordings anyway and shipped 67% speaker bleed both
+        times, which is what produced `_draw_microphone` on the recording
+        panel. One concept, one control, on the panel where it stays visible:
+        nothing about the microphone comes back to the picker. A recording
+        that must never touch the device still has `--only interviewee` on
+        the CLI."""
+        picker_view.draw_picker(self, self._rows, self._selected, self._call_type, self._show_demos,
+                                mode=self._picker_mode)
 
-        Keeping both left one concept -- is the microphone open -- with two
-        controls in two places, one of which is only reachable before the
-        interview starts and resets on every visit. That is the configuration
-        that caused the original confusion, not a fix for it: the operator used
-        both and got neither.
-
-        The one thing the pre-flight control uniquely guaranteed was that the
-        device was never opened AT ALL, and that guarantee is genuinely gone --
-        a run now opens the microphone and the operator closes it if they want
-        it closed. Accepted deliberately: `--only interviewee` is still there on
-        the CLI for a recording that must never touch the device, and
-        `_draw_microphone` RELEASES the device rather than muting it, so the OS
-        indicator goes off and the state is visible for the whole interview
-        instead of for the ten seconds before it."""
-        self._label(self._body, "FILE THIS INTERVIEW UNDER", font=self._f(FONT_LABEL), fg=FG_DIM).pack(
-            fill="x", padx=PAD, pady=(PAD, 6)
-        )
-        if not self._projects:
-            self._label(
-                self._body, f"No projects yet -- run `{VENV_PYTHON} -m app author --project <name>`",
-                font=self._f(FONT_LABEL), fg=FG_DIM, wraplength=self._px(RECORDING_WIDTH),
-            ).pack(fill="x", padx=PAD, pady=(0, PAD))
-        for path in self._projects:
-            # Each row: the name starts it the usual way; "record only" at the
-            # right starts it with the coach off (2026-11-30, issue #28). A
-            # second click target on the row, not a toggle to remember.
-            row = tk.Frame(self._body, bg=BG_PANEL)
-            row.pack(fill="x", padx=PAD, pady=1)
-            only = self._label(row, RECORD_ONLY_TEXT, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL, cursor="hand2")
-            only.pack(side="right", padx=8)
-            only.bind("<Button-1>", lambda _e, p=path: self._on_project_chosen(p, record_only=True))
-            item = tk.Label(
-                row, text=path, font=self._f(FONT_BODY), fg=FG, bg=BG_PANEL,
-                anchor="w", padx=8, pady=5, cursor="hand2",
-            )
-            item.pack(side="left", fill="x", expand=True)
-            item.bind("<Button-1>", lambda _e, p=path: self._on_project_chosen(p))
-        if self._projects:
-            self._label(
-                self._body, RECORD_ONLY_HINT_TEXT, font=self._f(FONT_LABEL), fg=FG_DIM,
-                wraplength=self._px(WRAP_PX),
-            ).pack(fill="x", padx=PAD, pady=(6, 0))
-        cancel = tk.Label(self._body, text="cancel", font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG, cursor="hand2")
-        cancel.pack(anchor="w", padx=PAD, pady=(6, PAD))
-        cancel.bind("<Button-1>", lambda _e: self._on_quit_picking())
-
-    def _draw_microphone(self, state: OverlayState) -> None:
-        """The microphone control, drawn on the RECORDING panel.
-
-        **This is where the pre-flight checkbox failed.** That control was
-        pre-flight only, so it was invisible at the exact moment the operator
-        wanted to know what the microphone was doing -- and on 2026-08-12 a
-        real operator missed it on two consecutive recordings and shipped 67%
-        speaker bleed both times. A setting you must remember before you start
-        is a setting you will forget.
-
-        Every conferencing tool keeps microphone state on screen for the whole
-        call, in one place, one click to change. This is that, in the panel
-        that is already always visible.
-
-        NOT Ctrl-armed, unlike record and stop. Those two are guarded because
-        they are hard to undo -- an accidental stop ends an interview. Muting
-        is instantly reversible, and putting a modifier on a control the
-        operator may want twice a minute would make the guard the thing they
-        fight rather than the thing that protects them.
-
-        The state is coloured, not just worded: an open microphone is the
-        condition that produces bleed, so it is the one that carries the
-        accent."""
-        row = tk.Frame(self._body, bg=BG)
-        row.pack(fill="x", padx=PAD, pady=(0, 6))
-        control = tk.Label(
-            row, text=state.mic_line, font=self._f(FONT_LABEL),
-            fg=ACCENT_HINT if state.mic_on else FG_DIM,
-            bg=BG_PANEL, anchor="w", padx=8, pady=4, cursor="hand2",
-        )
-        control.pack(fill="x")
-        control.bind("<Button-1>", lambda _e: self._on_mic_toggled())
-        self._label(
-            row, MIC_ON_HINT if state.mic_on else MIC_OFF_HINT,
-            font=self._f(FONT_LABEL), fg=FG_DIM,
-        ).pack(fill="x", pady=(2, 0))
-        self._draw_device_lines(row, state)
-
-    def _draw_device_lines(self, row, state: OverlayState) -> None:
-        """The device follower's notice (2026-11-30): ALWAYS two label lines
-        tall, blank when there is nothing to say, so a notice appearing or
-        fading never moves what is below it. The model cuts and splits the
-        text (a lone side over both lines, two sides a line each); the wrap width is narrower than the panel's inside (a
-        wider one would widen the panel)."""
-        lines = state.device_lines
-        frame = tk.Frame(row, bg=BG)
-        frame.pack(fill="x", pady=(2, 0))
-        wrap = self._px(DEVICE_WRAP_PX)
-        for index in range(2):
-            text, warning = lines[index] if index < len(lines) else ("", False)
-            tk.Label(
-                frame, text=text, font=self._f(FONT_LABEL),
-                fg=ACCENT_HINT if warning else FG_DIM, bg=BG,
-                anchor="w", justify="left", wraplength=wrap,
-            ).pack(fill="x")
+    def copy_to_clipboard(self, text: str) -> None:
+        """Puts `text` on the system clipboard through Tk, which writes it as
+        Unicode: no terminal in the way to reverse right-to-left text."""
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update()
 
     def _link(self, parent, text: str, action: "Callable[[], None]", *, bg) -> Any:
         """A small text control: a plain click, no Ctrl guard, because every
@@ -763,43 +709,6 @@ class OverlayWindow:
         label.bind("<Button-1>", _clicked)
         return label
 
-    def _draw_asked_note(self, head, state: OverlayState) -> None:
-        """A refused `asked ›` says why, for a few seconds, in the place of
-        `asked ›` and the count (2026-11-30). Nothing the cursor could be on
-        may move: the window re-fits its width to the header, and `skip ›` and
-        `undo` sit at its right edge, so the note's slot is never NARROWER
-        than the `asked ›` and count it covers (an invisible copy of both
-        shares its grid cell). It is wider only when the note is, and then
-        only where the panel has room to spare (the smoke render, 2026-11-30)."""
-        slot = tk.Frame(head, bg=BG_PANEL)
-        slot.pack(side="right")
-        ghost = tk.Frame(slot, bg=BG_PANEL)
-        ghost.grid(row=0, column=0, sticky="e")
-        # The same widgets the header draws without a note, in the panel's own
-        # colour: they hold the width and show nothing.
-        self._label(ghost, MARK_ASKED_TEXT, font=self._f(FONT_LABEL), fg=BG_PANEL, bg=BG_PANEL).pack(
-            side="right", padx=(8, 0))
-        self._label(ghost, state.progress_line, font=self._f(FONT_LABEL), fg=BG_PANEL, bg=BG_PANEL).pack(
-            side="right")
-        self._label(slot, state.asked_note, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL).grid(
-            row=0, column=0, sticky="e")
-
-    def _draw_coach_controls(self, parent, state: OverlayState, *, bg) -> None:
-        """Right to left on the COACH header: what can be done FROM this mode."""
-        if state.coach_mode == "off":
-            links = [("turn on", lambda: self._on_coach_mode("on"))]
-        elif state.coach_mode == "muted":
-            links = [("unmute", lambda: self._on_coach_mode("on")), ("off", lambda: self._on_coach_mode("off"))]
-        else:
-            links = [("mute", lambda: self._on_coach_mode("muted")), ("off", lambda: self._on_coach_mode("off"))]
-            if state.has_coach_line:
-                links.insert(0, ("hide", self._on_coach_hide))
-        for text, action in reversed(links):
-            self._link(parent, text, action, bg=bg).pack(side="right", padx=(8, 0))
-
-    def _on_quit_picking(self) -> None:
-        self._on_project_chosen("")
-
     def _draw_quit_confirm(self) -> None:
         """Right under the REC row, where the eye already is. Plain clicks:
         the question itself is the guard, and the recording runs on until
@@ -811,151 +720,45 @@ class OverlayWindow:
         self._link(row, QUIT_CONFIRM_NO, self._on_quit_cancelled, bg=BG_PANEL).pack(side="right", padx=(8, 8))
         self._link(row, QUIT_CONFIRM_YES, self._on_quit_confirmed, bg=BG_PANEL).pack(side="right")
 
-    def _draw_recording(self, state: OverlayState) -> None:
-        header = tk.Frame(self._body, bg=BG)
-        header.pack(fill="x", padx=PAD, pady=(PAD, 8))
+    # --- the live panel's menu and captions (UX redesign phase 2) -------------------
 
-        # The five things the operator asked to see while recording, in one
-        # row: that it is running, for how long, which project, and how to
-        # stop.
-        self._label(header, "●", font=self._f(FONT_BODY), fg=ACCENT).pack(side="left", padx=(0, 6))
-        self._label(header, "REC", font=self._f(FONT_TITLE), fg=ACCENT).pack(side="left", padx=(0, 10))
-        self._label(header, format_elapsed(state.elapsed_s), font=self._f(FONT_TIMER), fg=FG).pack(side="left")
-        self._label(
-            header, state.project or "", font=self._f(FONT_LABEL), fg=FG_DIM,
-        ).pack(side="left", padx=(10, 0))
+    def build_menu(self) -> Any:
+        """The `⋯` menu for the current state (`panel_menu`), as a `tk.Menu`.
+        Built fresh on every open, so it can never offer a stale action."""
+        menu = tk.Menu(self.root, tearoff=0, bg=BG_PANEL, fg=FG, activebackground=BG_BUTTON,
+                       activeforeground=FG, font=self._f(FONT_LABEL))
+        for item in panel_menu(self._state, sound_settings=self.sound_settings):
+            menu.add_command(label=item.label, command=lambda action=item.action: self._menu_action(action),
+                             state="normal" if item.enabled else "disabled")
+        return menu
 
-        stopping = state.phase == "stopping"
-        stop = tk.Label(
-            header, text="stopping..." if stopping else "STOP", font=self._f(FONT_TITLE),
-            fg=FG_DIM if stopping else FG, bg=BG_PANEL, padx=8, pady=3,
-            cursor="" if stopping else "hand2",
-        )
-        stop.pack(side="right")
-        # Between STOP and the timer, and NOT armed: resizing is the one
-        # gesture on this panel that cannot cost anything, so putting a Ctrl
-        # guard on it would teach the operator to Ctrl-click reflexively --
-        # which is exactly the habit the guard on STOP depends on them NOT
-        # having.
-        self._size_control(header, bg=BG_PANEL).pack(side="right", padx=(0, 10))
-        # Fold into the floater. Not armed, like the size control: folding costs
-        # nothing and a click on the pill brings the panel straight back.
-        self._fold_control(header, bg=BG_PANEL).pack(side="right", padx=(0, 10))
-        if not stopping:
-            # Ctrl-armed like the record control, and this is the direction
-            # that actually costs something: a stray click here ends a live
-            # interview while the customer is mid-sentence, and the recording
-            # cannot be resumed -- `stop()` closes the session.
-            self._arm(stop, self._on_stop_pressed, STOP_HINT_TEXT)
+    def open_menu(self, event: Any = None) -> str:
+        menu = self.build_menu()
+        try:
+            x = event.x_root if event is not None else self.root.winfo_pointerx()
+            y = event.y_root if event is not None else self.root.winfo_pointery()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        # Not a window drag.
+        return "break"
 
-        if state.quit_confirming and not stopping:
-            self._draw_quit_confirm()
-
-        # Drawn BEFORE the coaching regions and outside their guard: what the
-        # capture is doing outranks what to ask next, and an unfiled recording
-        # draws no coaching regions at all -- the run with nothing else moving
-        # on screen is the one that most needs to be told its audio stopped.
-        self._draw_status(state)
-        # Right below the capture status and ABOVE the coaching regions: it is
-        # a fact about what is being recorded, not about what to ask next, and
-        # it must be reachable in an uncoached run where no coaching regions
-        # are drawn at all.
-        self._draw_microphone(state)
-
-        # Both coaching regions are ABSENT in an uncoached run, not emptied.
-        # There is no coach process, so no `survey` and no `suggestion`
-        # message will ever arrive -- a "loading the survey..." panel would
-        # stand there claiming an in-flight request for the whole interview,
-        # and a "listening..." line would claim a coach that was never
-        # started. Drawn only under `state.shows_coaching`, whose rule lives
-        # in model.py because this file cannot be tested headless.
-        if state.shows_coaching:
-            # A general coach (unfiled) has no survey, so no NEXT QUESTION
-            # region: a resting "loading the survey" there would promise one.
-            if state.shows_question_panel:
-                question = tk.Frame(self._body, bg=BG_PANEL)
-                question.pack(fill="x", padx=PAD, pady=(0, 6))
-                head = tk.Frame(question, bg=BG_PANEL)
-                head.pack(fill="x", padx=8, pady=(6, 0))
-                self._label(head, "NEXT QUESTION", font=self._f(FONT_TITLE), fg=FG_DIM, bg=BG_PANEL).pack(side="left")
-                # Packed right to left: undo (while it lasts), skip, then the count.
-                if state.shows_undo:
-                    self._link(head, "undo", self._on_undo_skip, bg=BG_PANEL).pack(side="right", padx=(8, 0))
-                if state.can_skip:
-                    self._link(head, "skip \u203a", self._on_skip, bg=BG_PANEL).pack(side="right", padx=(8, 0))
-                # Coach off, or just back on (2026-11-30): the operator marks it asked.
-                if state.asked_note is not None:
-                    self._draw_asked_note(head, state)
-                else:
-                    if state.can_mark_asked:
-                        self._link(head, MARK_ASKED_TEXT, self._on_mark_asked, bg=BG_PANEL).pack(
-                            side="right", padx=(8, 0))
-                    self._label(
-                        head, state.progress_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL
-                    ).pack(side="right")
-                # Outside the note's branch on purpose: drawn whether or not a
-                # refused `asked ›` note shows, so nothing to its right moves.
-                if state.total_count:
-                    self._coverage_bar(head, state.asked_count, state.total_count, bg=BG_PANEL).pack(
-                        side="right", padx=(0, 8))
-                self._label(
-                    question, state.question_line, font=self._f(FONT_QUESTION), fg=FG, bg=BG_PANEL,
-                    wraplength=self._px(WRAP_PX),
-                ).pack(fill="x", padx=8, pady=(2, 0 if state.script_paused_line else 8))
-                # Coach off: the script no longer moves on by itself. Dim, and
-                # under the question rather than in place of it -- the question
-                # is what the interviewer reads from.
-                if state.script_paused_line:
-                    self._label(
-                        question, state.script_paused_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG_PANEL,
-                        wraplength=self._px(WRAP_PX - 16),  # inside the panel's own 8px padding
-                    ).pack(fill="x", padx=8, pady=(2, 8))
-
-            # The coach region only exists when the coach has said something.
-            # An always-present empty box trains the eye to skip the place the
-            # suggestion will appear.
-            #
-            # The COACH header itself is now always drawn (2026-11-25): it
-            # carries the hide / mute / off controls, and a muted or switched-
-            # off coach must stay reachable to turn back on. The empty-box rule
-            # still holds for the CARD: with no suggestion, only the dim line
-            # (listening, muted or off) sits under the header.
-            coach = tk.Frame(self._body, bg=BG_PANEL if state.has_coach_line else BG)
-            coach.pack(fill="x", padx=PAD, pady=(0, PAD))
-            coach_bg = BG_PANEL if state.has_coach_line else BG
-            coach_head = tk.Frame(coach, bg=coach_bg)
-            coach_head.pack(fill="x", padx=8 if state.has_coach_line else 0, pady=(6, 0))
-            self._label(
-                coach_head, "COACH", font=self._f(FONT_TITLE), fg=ACCENT_COACH, bg=coach_bg,
-            ).pack(side="left")
-            if state.coach_general:
-                self._label(
-                    coach_head, COACH_GENERAL_TAG, font=self._f(FONT_LABEL), fg=FG_DIM, bg=coach_bg,
-                ).pack(side="left", padx=(8, 0))
-            self._draw_coach_controls(coach_head, state, bg=coach_bg)
-            if state.has_coach_line:
-                self._label(
-                    coach, state.coach_line, font=self._f(FONT_BODY), fg=FG, bg=BG_PANEL, wraplength=self._px(WRAP_PX),
-                ).pack(fill="x", padx=8, pady=(2, 8))
+    def _menu_action(self, action: str) -> None:
+        if action.startswith("coach:"):
+            mode = action.split(":", 1)[1]
+            if mode == "hide":
+                self._on_coach_hide()
             else:
-                self._label(
-                    coach, state.coach_line, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG,
-                ).pack(fill="x", pady=(2, 0))
-                if state.coach_general and state.coach_mode == "off":
-                    self._label(
-                        coach, COACH_GENERAL_OFF_HINT, font=self._f(FONT_LABEL), fg=FG_DIM, bg=BG,
-                        wraplength=self._px(WRAP_PX),
-                    ).pack(fill="x", pady=(2, 0))
-        else:
-            # Says what this run IS, once, and makes no promise about anything
-            # arriving later.
-            #
-            # The SENTENCE is chosen in model.py, not here. There are two
-            # reasons for no coaching -- the operator asked for none, or one
-            # was asked for and did not come up -- and picking between them at
-            # the point of drawing is how they would quietly collapse back
-            # into one, which is the defect this branch was fixed for.
-            self._label(
-                self._body, state.coaching_absence_line, font=self._f(FONT_LABEL), fg=FG_DIM,
-            ).pack(fill="x", padx=PAD, pady=(0, PAD))
-        self._draw_hint(self._px(WRAP_PX))
+                self._on_coach_mode(mode)
+            return
+        handlers = {"mic": self._on_mic_toggled, "share": self._on_share_tab, "mark": self._on_mark,
+                    "sound": self._on_sound_settings, "size": self._toggle_size}
+        handler = handlers.get(action)
+        if handler is not None:
+            handler()
+
+    def toggle_captions(self, kind: str) -> None:
+        """Fold or unfold the captions for this kind of call, remember it, and
+        redraw from the same state."""
+        self._on_captions_folded(kind, not self.captions_folded(kind))
+        self.render(self._state)

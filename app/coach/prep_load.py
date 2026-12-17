@@ -15,8 +15,9 @@ from app.coach.skips import skipped_question_ids
 from app.coach import missed as missed_mod
 from app.coach import prep as prep_mod
 from app.coach.context import SurveyItem
+from app.session import call_kind
 from app.session import evidence as ev
-from app.session.reader import MalformedRecordError, list_session_ids, read_session
+from app.session.reader import MalformedRecordError, read_session
 
 
 def coverage_tracked(meta: dict) -> bool:
@@ -135,7 +136,7 @@ def _interviews(sessions_root):
     sessions_root = Path(sessions_root)
     if not sessions_root.is_dir():
         return
-    for session_id in sorted(list_session_ids(sessions_root)):
+    for session_id in sorted(call_kind.interview_ids(sessions_root)):
         session_dir = sessions_root / session_id
         try:
             meta = ev.read_meta(session_dir)

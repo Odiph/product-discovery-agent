@@ -45,8 +45,10 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import PlainTextResponse, Response
 
 from app import config as config_mod
+from app.session.frames import FrameStore
 from app.session.store import SessionStore
 from app.web.hub import ConnectionHub, hello_payload
+from app.web.share import register_share_routes
 from app.web.status import StatusBoard, status_message
 
 logger = logging.getLogger(__name__)
@@ -85,6 +87,9 @@ MESSAGE_TYPE_SUGGESTION = "suggestion"
 # thing the surface can show that cannot be delayed or emptied by a slow or
 # failing vendor call.
 MESSAGE_TYPE_SURVEY = "survey"
+# UX redesign phase 2: each side's loudness for the overlay's meters
+# (`app/web/hub.py::levels_payload`). Numbers only. The phone page ignores it.
+MESSAGE_TYPE_LEVELS = "levels"
 
 # The ENTIRE client->server protocol surface (D-01/D-02/03-CONTEXT.md's
 # deferred two-way control channel). Asserted as SET EQUALITY, not a
@@ -107,6 +112,7 @@ SERVER_MESSAGE_TYPES = frozenset(
         MESSAGE_TYPE_SERVER_STATUS,
         MESSAGE_TYPE_SUGGESTION,
         MESSAGE_TYPE_SURVEY,
+        MESSAGE_TYPE_LEVELS,
     }
 )
 
@@ -319,11 +325,13 @@ def create_app(
     heartbeat_timeout_ms: int = config_mod.DEFAULT_HEARTBEAT_TIMEOUT_MS,
     reconnect_backoff_base_ms: int = config_mod.DEFAULT_RECONNECT_BACKOFF_BASE_MS,
     reconnect_backoff_cap_ms: int = config_mod.DEFAULT_RECONNECT_BACKOFF_CAP_MS,
+    frame_store: Optional["FrameStore"] = None,
 ) -> FastAPI:
-    """Builds the ASGI app. Registers exactly five routes, all beneath the
-    per-run token: the page, the three assets, and the socket. No other route
-    ever serves anything -- a catch-all falls through to a generic 404 that
-    echoes nothing (D-05).
+    """Builds the ASGI app. Registers five routes, all beneath the per-run
+    token: the page, the three assets, and the socket -- plus, when the run has
+    a `frame_store`, the share page, its scripts and the frame upload
+    (`app/web/share.py`). No other route ever serves anything -- a catch-all
+    falls through to a generic 404 that echoes nothing (D-05).
 
     `status_board` defaults to a fresh, healthy `StatusBoard` when omitted
     (e.g. in tests that don't exercise 03-02's server-status path);
@@ -484,6 +492,15 @@ def create_app(
                 event="ws-disconnected",
                 detail={"reason": disconnect_reason, "connection_count": hub.connection_count},
             )
+
+    register_share_routes(
+        app,
+        token_matches=_token_matches,
+        origin_allowed=_origin_allowed,
+        page_policy=content_security_policy,
+        static_dir=static_dir,
+        frame_store=frame_store,
+    )
 
     @app.get("/{_catch_all:path}")
     async def catch_all(_catch_all: str) -> Response:

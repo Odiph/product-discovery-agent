@@ -73,7 +73,13 @@ _COACH_COMMANDS = (
     COMMAND_COACH_HIDE, COMMAND_COACH_MUTE, COMMAND_COACH_UNMUTE, COMMAND_COACH_OFF, COMMAND_COACH_ON,
 )
 _SURVEY_COMMANDS = (COMMAND_SURVEY_SKIP, COMMAND_SURVEY_UNSKIP, COMMAND_SURVEY_ASKED)
-ALL_COMMANDS = (COMMAND_MIC_ON, COMMAND_MIC_OFF, *_COACH_COMMANDS, *_SURVEY_COMMANDS)
+# UX redesign phase 2: "Mark this moment". The interview appends to the
+# call's `marks.jsonl` and answers with `marks_state_line`.
+COMMAND_MARK = "mark"
+ALL_COMMANDS = (COMMAND_MIC_ON, COMMAND_MIC_OFF, *_COACH_COMMANDS, *_SURVEY_COMMANDS, COMMAND_MARK)
+
+# What the interview prints after a mark is written: how many the call has.
+MARKS_STATE_PREFIX = "[marks]"
 
 # The three states the coach can be in. "muted": it still runs and records
 # every suggestion, none is shown. "off": it makes no model calls at all --
@@ -121,6 +127,20 @@ def microphone_state_line(enabled: bool) -> str:
     and the parser cannot drift -- the defect that left the coach panel dead
     for a fortnight was two spellings of one wire key."""
     return f"{MIC_STATE_PREFIX} {'on' if enabled else 'off'}"
+
+
+def marks_state_line(count: int) -> str:
+    """The line the interview prints after writing a mark."""
+    return f"{MARKS_STATE_PREFIX} {int(count)}"
+
+
+def parse_marks_state(line: str) -> "Optional[int]":
+    """The reported mark count, or `None` for any line that is not one."""
+    text = line.strip()
+    if not text.startswith(MARKS_STATE_PREFIX):
+        return None
+    value = text[len(MARKS_STATE_PREFIX):].strip()
+    return int(value) if value.isdigit() else None
 
 
 def parse_microphone_state(line: str) -> "Optional[bool]":
@@ -309,6 +329,7 @@ class ControlChannel:
         on_microphone: "Callable[[bool], None]",
         on_coach: "Optional[Callable[[str], None]]" = None,
         on_survey: "Optional[Callable[[str, str], None]]" = None,
+        on_mark: "Optional[Callable[[], None]]" = None,
     ) -> None:
         """`on_coach` gets the verb's last word (`hide`, `mute`, `unmute`,
         `off`, `on`); `on_survey` gets (`skip`, `unskip` or `asked`, question id).
@@ -318,6 +339,7 @@ class ControlChannel:
         self._on_microphone = on_microphone
         self._on_coach = on_coach
         self._on_survey = on_survey
+        self._on_mark = on_mark
         self._thread: "Optional[threading.Thread]" = None
         self._stop = threading.Event()
         # Set when the OTHER side closed the stream (end of input, or a broken
@@ -370,6 +392,10 @@ class ControlChannel:
         if line == COMMAND_MIC_OFF:
             logger.info("control: microphone off")
             self._on_microphone(False)
+            return True
+        if line == COMMAND_MARK and self._on_mark is not None:
+            logger.info("control: mark")
+            self._on_mark()
             return True
         if line in _COACH_COMMANDS and self._on_coach is not None:
             action = words[-1].lower()

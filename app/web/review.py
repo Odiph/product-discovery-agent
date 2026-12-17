@@ -71,7 +71,7 @@ from app.coach import rejection_store
 from app.coach.asked_store import CRITIQUE_DOC_FILENAME
 from app.session import evidence_view
 from app.session.participant import read_participant
-from app.session.reader import list_session_ids
+from app.session.call_kind import interview_ids
 from app.session.render import TRANSCRIPT_DOC_FILENAME
 from app.web.accept import register_accept_routes
 from app.web.author import _FORBIDDEN, _host_header_is_loopback, register_hypothesis_routes
@@ -773,7 +773,7 @@ def _people(paths: Any) -> "dict[str, Any]":
         return {"sessions": 0, "fewest": 0, "most": 0, "certain": True}
     labels = {
         name: read_participant(paths.sessions_root / name)
-        for name in list_session_ids(paths.sessions_root)
+        for name in interview_ids(paths.sessions_root)
     }
     bounds = people_bounds(labels)
     return {
@@ -838,7 +838,7 @@ def sessions_at(sessions_root: Path) -> "list[dict[str, Any]]":
             "rendered": (sessions_root / name / TRANSCRIPT_DOC_FILENAME).is_file(),
             "participant": read_participant(sessions_root / name),
         }
-        for name in list_session_ids(sessions_root)
+        for name in interview_ids(sessions_root)
     ]
 
 
@@ -860,7 +860,7 @@ def resolve_session(
     behaves before the operator has touched the picker."""
     if requested is None:
         return default, None
-    if requested not in list_session_ids(sessions_root):
+    if requested not in interview_ids(sessions_root):
         # Deliberately does not echo the requested value back into the
         # message. It is attacker-controlled text heading for a page that
         # renders it, and the operator does not need it repeated to understand

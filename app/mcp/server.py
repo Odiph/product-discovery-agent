@@ -67,9 +67,14 @@ def _initialize(params: "dict[str, Any]") -> "dict[str, Any]":
         "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
         "instructions": (
             "Read-only access to this machine's interview discovery corpus. Start with "
-            "list_projects. No verbatim customer speech is exposed by any tool, by design: "
-            "facts carry an abstracted claim, never the quote behind it, and no transcript "
-            "text or audio is reachable here."
+            "list_projects. No interview's verbatim speech is exposed by any tool, by design: "
+            "facts carry an abstracted claim, never the quote behind it, and no interview "
+            "transcript or audio is reachable here. The one exception is get_transcript: the "
+            "words of calls the operator recorded as 'transcript only' (sales, partner and other "
+            "calls that are not interviews), and of a project's interviews only when that "
+            "project's project.json declares agent_transcripts: true. A transcript is never "
+            "evidence: claims come from the other tools. Its turns may include a marker entry "
+            "{marker, at_s}: a moment the operator marked during the call as worth coming back to."
         ),
     }
 

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import AbstractSet, Any, Optional, Sequence
+from typing import AbstractSet, Any, Mapping, Optional, Sequence
 
 from fastapi import WebSocket
 
@@ -71,6 +71,32 @@ WIRE_SURVEY_KEYS = frozenset(
         "skipped_count",
     }
 )
+
+
+# UX redesign phase 2: the exact, and only, key set a `levels` message may
+# carry -- each side's loudness in dBFS, for the overlay's You / Them meters.
+# Numbers only: no text, no device name. Pinned by set equality like the
+# sets above.
+WIRE_LEVELS_KEYS = frozenset({"type", "interviewer", "interviewee"})
+
+# How often `levels` is sent, and how far back each reading looks. Short
+# enough that a meter moves with speech; the 15 s feed-watch window would
+# hold a meter up long after the speaker stopped.
+LEVELS_INTERVAL_S = 0.25
+LEVELS_WINDOW_S = 0.5
+
+
+def levels_payload(levels: "Mapping[str, Optional[float]]") -> dict[str, Any]:
+    """Projects per-speaker readings onto the `levels` allowlist: a missing
+    side, or anything that is not a number, is `None` ("not measured")."""
+    def _reading(speaker: str) -> "Optional[float]":
+        value = levels.get(speaker)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return round(float(value), 1)
+
+    return {"type": "levels", "interviewer": _reading("interviewer"),
+            "interviewee": _reading("interviewee")}
 
 
 def wire_payload(record: SegmentRecord) -> dict[str, Any]:
@@ -302,6 +328,12 @@ class ConnectionHub:
         `survey_payload()`'s docstring for why this one has no
         callers-decide-whether rule."""
         await self._broadcast_payload(survey_payload(survey, asked=asked, skipped=skipped))
+
+    async def broadcast_levels(self, levels: "Mapping[str, Optional[float]]") -> None:
+        """Fans one `levels` reading out -- same per-connection isolation as
+        every other broadcast here. Sent on a timer by `app/main.py`, which
+        skips it when nobody is connected."""
+        await self._broadcast_payload(levels_payload(levels))
 
     async def _broadcast_payload(self, payload: dict) -> None:
         """Fans one JSON-able payload out to every active connection. Each

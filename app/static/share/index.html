@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Share a tab with this call</title>
+  <script type="module" src="share/share.js"></script>
+</head>
+<body>
+  <h1>Share the call's tab</h1>
+  <p>Pick the Meet or Zoom tab in Chrome's dialog. While it is shared, this call keeps a
+    still of that tab whenever it changes, so Claude Code can see what was on screen.
+    The picture only: no sound is taken from the tab.</p>
+  <p>Presenting from Meet or Zoom yourself? Share the tab you are presenting, not the
+    meeting tab: the meeting app covers its own tab with a "You are presenting" screen,
+    and that is all that would be kept.</p>
+  <p><button id="share" type="button">Share the call's tab</button></p>
+  <p id="status" role="status">Not sharing.</p>
+  <p>Keep this page open until the call ends. You can switch tabs freely.</p>
+</body>
+</html>

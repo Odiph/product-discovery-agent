@@ -51,6 +51,7 @@ from app.control import (
     parse_coach_refusal,
     parse_coach_report,
     parse_device_state,
+    parse_marks_state,
     parse_microphone_state,
 )
 
@@ -148,6 +149,23 @@ def parse_join_token(line: str) -> "Optional[str]":
     return match.group(1) if match else None
 
 
+SESSION_PATH_PREFIX = "Session path: "
+"""The line `app/main.py` prints once the session folder exists."""
+
+
+def parse_session_path(line: str) -> "Optional[Path]":
+    """The session folder out of the child's `Session path:` line, or `None`.
+
+    The call-done card (UX redesign phase 3) needs to know WHICH call just
+    ended, to file it and to name it in the debrief command. Like
+    `parse_join_token`, this reads a line printed for a human; the test pins
+    the prefix against `app/main.py`."""
+    if not line.startswith(SESSION_PATH_PREFIX):
+        return None
+    value = line[len(SESSION_PATH_PREFIX):].strip()
+    return Path(value) if value else None
+
+
 ERROR_LINE_MAX = 200
 CLEAN_EXIT_MESSAGE = "closed"
 """What a cleanly stopped interview reports. Shown on the idle overlay, but not
@@ -173,6 +191,7 @@ class InterviewSession:
         loopback_only: bool = False,
         general_coach: bool = False,
         coach_start: str = "on",
+        transcript_only: bool = False,
         python_executable: str = sys.executable,
         repo_root: "Optional[Path]" = None,
         port: int = 8765,
@@ -186,11 +205,14 @@ class InterviewSession:
         # always passes it (test_overlay_exit_reason).
         self._log_name = log_name
         self._last_error_line: "Optional[str]" = None
+        # The folder this interview writes to, once it has said so.
+        self._session_dir: "Optional[Path]" = None
         self.read_from = tuple(read_from)
         self.coached = coached
         self.loopback_only = loopback_only
         self.general_coach = general_coach
         self.coach_start = coach_start
+        self.transcript_only = transcript_only
         self._events = events
         self._python = python_executable
         self._repo_root = repo_root or Path(__file__).resolve().parents[2]
@@ -240,6 +262,9 @@ class InterviewSession:
             # brief or survey cannot load, and that rule is worth more than the
             # convenience of reaching this state by accident.
             argv.append("--no-coach")
+            if self.transcript_only:
+                # Marks the call so every reader of interviews leaves it out.
+                argv.append("--transcript-only")
         elif self.general_coach:
             # An unfiled recording (2026-11-27): a coach with no grounding, so it
             # can be switched on live. Explicit, like `--no-coach` above.
@@ -247,6 +272,13 @@ class InterviewSession:
         if self.coached and self.coach_start != "on":
             argv += ["--coach-start", self.coach_start]
         return argv
+
+    def child_env(self) -> "dict[str, str]":
+        """The interview's environment: this process's, with the live-view
+        browser tab turned off (UX redesign phase 2 -- the panel carries what
+        that page was used for). A copy: the overlay's own is untouched, and
+        `python -m app start` from a terminal still opens the page."""
+        return {**os.environ, "APP_OPEN_BROWSER": "0"}
 
     def _spawn_child(self, argv: "list[str]") -> Any:
         creation_flags = 0
@@ -268,6 +300,7 @@ class InterviewSession:
             text=True,
             bufsize=1,
             creationflags=creation_flags,
+            env=self.child_env(),
         )
 
     # --- lifecycle --------------------------------------------------------
@@ -300,7 +333,13 @@ class InterviewSession:
         # here rather than from a waiter thread because this is the moment the
         # overlay can be sure there is no more output to show.
         if not self._stopping.is_set():
-            self._events.put(SessionEvent(kind="exited", message=self._exit_message()))
+            self._events.put(self._exited(self._exit_message()))
+
+    def _exited(self, message: str) -> SessionEvent:
+        """Every `exited` event, carrying the session folder when one was
+        seen, so the overlay can show the call-done card for THIS call."""
+        payload = None if self._session_dir is None else {"session_dir": str(self._session_dir)}
+        return SessionEvent(kind="exited", message=message, payload=payload)
 
     def _exit_message(self) -> str:
         """The interview's last `ERROR:` line (it says why: a refused file, a
@@ -341,6 +380,12 @@ class InterviewSession:
                     payload["refused"] = refused
                 self._events.put(SessionEvent(kind="coach", payload=payload))
                 continue
+            # How many marked moments the call has (UX redesign phase 2): the
+            # overlay's count is this report, never its own clicks.
+            marks = parse_marks_state(line)
+            if marks is not None:
+                self._events.put(SessionEvent(kind="marks", payload={"count": marks}))
+                continue
             # The device follower's per-side state (2026-11-30). Parsed at any
             # time, like the reports above: it can print before the session
             # path and the join token are known.
@@ -355,6 +400,8 @@ class InterviewSession:
             logger.info("interview: %s", scrub_for_log(line))
             if line.startswith("ERROR:"):
                 self._last_error_line = line
+            if self._session_dir is None:
+                self._session_dir = parse_session_path(line)
             if self._token is None:
                 token = parse_join_token(line)
                 if token is not None:
@@ -418,6 +465,13 @@ class InterviewSession:
             return
         self.send_command(COMMAND_MIC_ON if enabled else COMMAND_MIC_OFF)
 
+    @property
+    def share_url(self) -> "Optional[str]":
+        """The interview's share page (2026-12-07), on loopback like the socket,
+        or `None` until the join line has been read."""
+        token = self._token
+        return None if token is None else f"http://127.0.0.1:{self._port}/s/{token}/share"
+
     def send_command(self, line: str) -> None:
         """Writes one control line (`app/control.py`) to the running interview.
         Same rule as `set_microphone`: failures are logged and swallowed, never
@@ -458,7 +512,7 @@ class InterviewSession:
                 # is how this reported "closed" for every unflushed session
                 # before `app/interrupt.py` existed. Anything non-zero means
                 # the ordered shutdown did not finish.
-                self._events.put(SessionEvent(kind="exited", message=_exit_message(code)))
+                self._events.put(self._exited(_exit_message(code)))
                 return
             time.sleep(0.2)
 
@@ -474,9 +528,4 @@ class InterviewSession:
             process.wait(timeout=5)
         except Exception:  # noqa: BLE001
             pass
-        self._events.put(
-            SessionEvent(
-                kind="exited",
-                message="force-closed after it did not shut down -- check the transcript's tail",
-            )
-        )
+        self._events.put(self._exited("force-closed after it did not shut down -- check the transcript's tail"))

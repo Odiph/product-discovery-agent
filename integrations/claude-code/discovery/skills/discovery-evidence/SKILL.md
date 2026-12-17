@@ -38,6 +38,12 @@ Claude Code since. Say that; do not work around it.
 4. `get_hypotheses`, `get_survey` and `list_interviews` when you need the
    statements, the questions asked or how many interviews there are.
    `get_interview_summary` for one interview.
+5. `get_transcript` only for calls the operator recorded as "transcript only"
+   (sales, partner and other calls that are not interviews): it lists them, or
+   returns one call's speaker turns. These calls are never evidence: they are
+   not counted, extracted or synthesized, so never cite one as a finding. An
+   entry `{"marker": "★", "at_s": ...}` between turns is a moment the operator
+   marked during the call as worth coming back to.
 
 ## 3. What counts as evidence
 

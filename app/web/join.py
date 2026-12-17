@@ -47,4 +47,7 @@ def create_join(*, port: int) -> JoinInfo:
     token = generate_join_token()
     join_url = f"http://{LIVE_VIEW_HOST}:{port}/s/{token}"
     print(f"Join URL: {join_url}")
+    # The share page (2026-12-07): where the call's tab is shared. After the
+    # join line, which the overlay reads the token from.
+    print(f"Share a tab: {join_url}/share")
     return JoinInfo(token=token, port=port, join_url=join_url)

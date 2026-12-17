@@ -62,6 +62,7 @@ export const MESSAGE_TYPE_SEGMENT = "segment";
 export const MESSAGE_TYPE_SERVER_STATUS = "server_status";
 export const MESSAGE_TYPE_SUGGESTION = "suggestion";
 export const MESSAGE_TYPE_SURVEY = "survey";
+export const MESSAGE_TYPE_LEVELS = "levels";
 
 export const STATUS_HEALTHY = "healthy";
 export const STATUS_DEGRADED = "degraded";

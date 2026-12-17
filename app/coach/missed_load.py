@@ -24,7 +24,7 @@ from app.coach import mirror_load
 from app.coach import walked_past
 from app.coach.prompt_judge import PromptItem
 from app.session import evidence as ev
-from app.session.reader import list_session_ids
+from app.session.call_kind import interview_ids
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ def _inputs(context_dir, sessions_root, *, groups, claims):
         return (), {}, {}
     # Only directories actually on disk: a session id is a corpus string, and
     # `sessions_root / id` must never be built from one that is not listed.
-    on_disk = set(list_session_ids(sessions_root)) if sessions_root.is_dir() else set()
+    on_disk = set(interview_ids(sessions_root)) if sessions_root.is_dir() else set()
     turns_by_session, unconfirmed = {}, set()
     for session_id in sorted({claim.session_id for claim in claims} & on_disk):
         session_dir = sessions_root / session_id

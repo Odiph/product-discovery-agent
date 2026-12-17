@@ -129,7 +129,11 @@ the comments around each citation carry the reasoning that matters.
 the live view is served on `127.0.0.1` only (port 8765), and every route on it
 requires a random token generated fresh for that run. The console, the
 authoring page and the hub listen on `127.0.0.1` only too. The MCP server is
-read-only and never returns quotes, transcripts, audio or interviewee names. See `SECURITY.md`.
+read-only and never returns an interview's quotes, transcript, audio or interviewee
+names. The one exception is `get_transcript`, which returns the words of calls you
+recorded as **transcript only**, and of a project's interviews only if you opt that
+project in (see [Letting your agent read interview transcripts](#letting-your-agent-read-interview-transcripts)).
+See `SECURITY.md`.
 
 ## Setup (first run on a new machine)
 
@@ -310,10 +314,11 @@ The overlay lives in the Windows tray until you quit it:
 
 | You do | What happens |
 |---|---|
-| Click the icon, or the tray icon | The overlay comes forward at the project list. If it is already open, it comes forward; a second one never opens |
+| Click the icon, or the tray icon | The overlay comes forward at the **NEW CALL** picker. If it is already open, it comes forward; a second one never opens |
+| Tray menu **New call** | The overlay comes forward at the picker, even when it was showing why the last recording ended. During a recording it only comes forward |
 | Tray menu **Star on GitHub** / **Send feedback** | Opens the project's GitHub page, or a new issue there, in your browser |
 | Escape (while not recording) | Hides it to the tray. A live recording is never hidden |
-| Tray menu **Quit** | Quits. During a recording it first asks "Stop the recording and quit?" on the overlay, and keeps recording until you answer; Escape answers no |
+| Tray menu **Quit** | Quits. During a recording it first asks "Stop the recording and quit?" on the overlay, and keeps recording until you answer; Escape answers no. Clicking **Quit** again while it asks answers yes: the recording stops cleanly and the transcript is kept |
 | Ctrl+Q | Quits when not recording. During a recording it only reminds you how to stop |
 | Ctrl+Escape | Stops a live recording cleanly and quits, without asking. Windows may take this key for the Start menu; the tray's Quit always works |
 
@@ -321,10 +326,72 @@ Only one interview can record at a time in your Windows logon, however it was
 started: a second `start` refuses with "another interview is already
 recording" before it opens a device (two at once crash both).
 
+### Starting and stopping a call from the overlay
+
+Click **NEW CALL**. The picker lists your projects by name, most recent first,
+with how many calls each has and when the last one was. Sub-projects sit
+indented under their parent. The project you used last is already selected
+(outlined); a click on another row selects it, and never starts anything.
+Demo projects and test folders are hidden; **Show demo projects** lists the
+demos too. **Cancel** or Escape leaves the picker.
+
+Under the list, one switch says what kind of call this is:
+
+| Switch | What gets recorded |
+|---|---|
+| **Interview** (coach helps you) | An interview, with the coach on or off the way you last left it, and the project's survey on screen |
+| **Just transcript** (sales, partners) | A call that is not research, with no coach; see "Recording a call that is not an interview" below. Works on the unfiled row too, for a plain transcription that belongs to no project |
+
+The picker remembers each project's switch, and the last project you started,
+in `.overlay-picker.json` at the repo root. Delete it to start from the most
+recent project again.
+
+**Hold to start, hold to stop.** Press and hold **● HOLD TO START** for about a
+second while a red bar fills. Let go early, move off the button, or switch to
+another window, and nothing starts. A quick click says "hold the button to
+start". Holding Enter works too. Stopping is the same: hold **■ HOLD TO STOP**
+on the recording panel. Ctrl+click still starts or stops at once, for anyone
+used to it.
+
+**+ New project** opens a short form: a name and, optionally, one line on what
+you are trying to learn (it becomes the project's outcome). **CREATE** makes the
+project and selects it in the picker. A name that differs from an existing
+project's only by case or punctuation is refused. You can write the brief and
+survey later with `author`; until a project has either, its calls get the
+general coach (below). A project with a brief or survey that cannot be read
+still refuses to start, and says why.
+
 **When a recording ends on its own,** the overlay shows the interview's last
 `ERROR:` line and the name of its log, for example
 `ERROR: ... -- log: overlay-20261126T090507.log`. The tray click keeps that
-message on screen until you start the next recording.
+message on screen until you start the next recording; the tray's **New call**
+goes to the picker anyway.
+
+#### After the call
+
+When you stop a recording yourself and it closes cleanly, the panel shows
+**CALL DONE · 20:16 · SAVED**, where the call is filed ("Filed under Orchard co")
+and, for a call with a script, how much of it was covered ("Covered 7 of 9
+questions"). From there:
+
+- **COPY DEBRIEF COMMAND** puts `/discovery:debrief <project>/<call id>` on the
+  clipboard. Paste it into Claude Code, in the repository where you keep your
+  notes: it reads the call, writes a transcript and a takeaways file into that
+  repository's `discovery/` folder (in the format of the files already there),
+  and puts a follow-up message for the other person on the clipboard, in the
+  language the call was held in. It needs the plugin (see
+  [Another repository: the `discovery` Claude Code plugin](#another-repository-the-discovery-claude-code-plugin)). An interview is readable only after you opt its project in, see
+  [Letting your agent read interview transcripts](#letting-your-agent-read-interview-transcripts).
+- **File under ›** lists your projects; pick one and **FILE HERE** moves the call
+  there. It refuses, and says why on the card, for a call that is already
+  reviewed (its claims and logs live in the project it was recorded in), a call
+  whose folder another program has open, or a project that already has a call
+  with the same id. From a terminal: `move-call <call id> --project <where it is> --to <project>`.
+- **New call** opens the picker; **Close** closes the card. Escape only hides the
+  overlay: the tray icon brings the card back, so the debrief command is not lost.
+
+When the recording did not close cleanly, there is no card: the panel shows
+what went wrong, in red, as above.
 
 **Logs.** Every overlay run writes `logs/overlay-<date>T<time>.log` in the
 repository folder: everything the overlay's console shows, including the
@@ -352,25 +419,55 @@ transcript with its time, so nothing is lost after the call.
 |---|---|---|---|
 | **skip ›** | next-question panel | Moves past the question on screen because the answer already came up. Each click skips one more. **undo** appears for 8 seconds after each skip | "Skipped by you", in its own column. Never counted as asked, and prep does not list it as "never reached". If you later ask it anyway, it counts once, as asked |
 | **asked ›** | next-question panel, **coach off**, and just after you turn it back on | Marks the question on screen asked, because you just asked it and the paused tracker cannot hear it. Moves to the next one at once. No undo. It stays after you turn the coach back on (or to muted), because your first turn after that is not shown to the tracker either: if that turn was the question on screen, click **asked ›**. It goes when the question on screen moves on: the tracker ticks a question (any question, not only the one on screen), or you skip or mark one. **undo** of a skip puts it back the way that skip found it: if the skip took **asked ›** away, undo brings it back (unless the tracker ticked a question, or you marked or skipped one, in between). Talking, an "mm-hm" or an echo of the other side does not close it. Turning the coach off and on again brings it back for the question on screen then. If a click is refused, a dim note takes its place for about three seconds: "already ticked" (the tracker or an earlier click already counted it: nothing to do) or "not recorded: use skip ›" (the question moved on just before your click reached the interview). It never appears in a call where the coach was never off | Counted as asked everywhere (hub, prep, the report), marked "marked asked by you" on the timeline. Not a skip: use **skip ›** when the answer came up without you asking |
-| **hide** | coach header | Clears the current card. The next suggestion shows as usual | "coach card hidden by you" on the timeline |
-| **MIC ON / MIC OFF** | recording panel | Releases your microphone (nothing of yours is recorded or transcribed), or opens it again. On a "system audio only" recording it opens the microphone for the first time, which records your side from then on. If the microphone stops on its own (or a switch to another microphone fails), the panel turns to **MIC OFF**: click to open it again, and that click looks the device up afresh: the one you pinned with `--interviewer-device` (or `APP_INTERVIEWER_DEVICE`) if you pinned one, otherwise the default microphone (with devices following: the microphone the follower would choose now), instead of simply re-opening the one that failed. With `APP_FOLLOW_DEVICES=0`, a microphone that was connected, or made the Windows default, after the recording started may not be found until the next recording; with devices following (the default) the click opens the follower's current target for the microphone instead (see "Devices during a recording"). A pinned microphone that is not there stays **MIC OFF** and the timeline says which name was not found; plug it in or switch it on and click again. A plain off and on with nothing failed opens the same microphone again with `APP_FOLLOW_DEVICES=0`; with devices following, it opens the microphone the follower would choose now, which is a different one if Windows or the call moved while it was off; the panel and the transcript then show that as a switch | "microphone" events on the timeline, so a silent stretch on your track reads as released, not as you saying nothing; each "on" names the microphone it opened (`reresolved` when it was looked up afresh after a failure), and one that failed names the microphone and why |
-| **mute / unmute** | coach header | No cards while muted. The coach keeps running and every suggestion is still written, marked not shown | "Withheld while the coach was muted or off", never counted as dropped by the critic, and outside the uptake number |
-| **off / turn on** | coach header | Nothing you or they say while it is off goes to the AI model for the rest of the call: once you turn it back on, the coach sees the call with each off stretch left out (it is told a stretch was not shared), and each speaker's first turn after you turn it on is left out too, because it may have begun while the coach was off; their first turn gets no suggestion, and your first question is not ticked off on the script, so **asked ›** stays on the panel until the question on screen moves on: click it if that first question was the one on screen. A turn that was still being transcribed when you clicked off is left out as well. The commands you run after the call (`extract`, `coverage --yes`) read the whole transcript, off stretches included. While off: no suggestions, and the script panel pauses (questions you ask meanwhile are not ticked off live). The next question stays on screen with "coach off: asked › when you ask it, skip › if answered anyway" under it: read from it and step through it by hand, microphone on or off. Transcription keeps running: the audio still goes to the transcription service (Soniox), and is billed | "coach off by you" and "coach back on (N turns not coached)" on the timeline. The session counts as only partly tracked: what it did record (questions heard while the coach was on, questions you marked **asked ›**, skips) is known and counted; the rest is "not found, check by hand", never "never asked", and `coverage --yes` (a model call) reads it from the transcript |
+| **Hide this suggestion** | **⋯** menu | Clears the current card. The next suggestion shows as usual | "coach card hidden by you" on the timeline |
+| **Microphone: on / off** | **⋯** menu (the health line says **mic off** while it is released) | Releases your microphone (nothing of yours is recorded or transcribed), or opens it again. On a "system audio only" recording it opens the microphone for the first time, which records your side from then on. If the microphone stops on its own (or a switch to another microphone fails), the menu says **Microphone: off**: choose it to open it again, and that click looks the device up afresh: the one you pinned with `--interviewer-device` (or `APP_INTERVIEWER_DEVICE`) if you pinned one, otherwise the default microphone (with devices following: the microphone the follower would choose now), instead of simply re-opening the one that failed. With `APP_FOLLOW_DEVICES=0`, a microphone that was connected, or made the Windows default, after the recording started may not be found until the next recording; with devices following (the default) the click opens the follower's current target for the microphone instead (see "Devices during a recording"). A pinned microphone that is not there stays off and the timeline says which name was not found; plug it in or switch it on and click again. A plain off and on with nothing failed opens the same microphone again with `APP_FOLLOW_DEVICES=0`; with devices following, it opens the microphone the follower would choose now, which is a different one if Windows or the call moved while it was off; the panel and the transcript then show that as a switch | "microphone" events on the timeline, so a silent stretch on your track reads as released, not as you saying nothing; each "on" names the microphone it opened (`reresolved` when it was looked up afresh after a failure), and one that failed names the microphone and why |
+| **Mute coach / Unmute coach** | **⋯** menu | No cards while muted. The coach keeps running and every suggestion is still written, marked not shown | "Withheld while the coach was muted or off", never counted as dropped by the critic, and outside the uptake number |
+| **Turn coach off / Turn coach on** | **⋯** menu | Nothing you or they say while it is off goes to the AI model for the rest of the call: once you turn it back on, the coach sees the call with each off stretch left out (it is told a stretch was not shared), and each speaker's first turn after you turn it on is left out too, because it may have begun while the coach was off; their first turn gets no suggestion, and your first question is not ticked off on the script, so **asked ›** stays on the panel until the question on screen moves on: click it if that first question was the one on screen. A turn that was still being transcribed when you clicked off is left out as well. The commands you run after the call (`extract`, `coverage --yes`) read the whole transcript, off stretches included. While off: no suggestions, and the script panel pauses (questions you ask meanwhile are not ticked off live). The next question stays on screen with "coach off: asked › when you ask it, skip › if answered anyway" under it: read from it and step through it by hand, microphone on or off. Transcription keeps running: the audio still goes to the transcription service (Soniox), and is billed | "coach off by you" and "coach back on (N turns not coached)" on the timeline. The session counts as only partly tracked: what it did record (questions heard while the coach was on, questions you marked **asked ›**, skips) is known and counted; the rest is "not found, check by hand", never "never asked", and `coverage --yes` (a model call) reads it from the transcript |
+| **★ Mark this moment** | the panel, on a **Just transcript** call; the **⋯** menu on an interview | Marks the moment as worth coming back to. The pill counts them (**★2**) and the call-done card says how many | A **★ marked moment** line at its place in the rendered transcript, and a marker entry between the turns `get_transcript` returns (see below). Kept in the call's own `marks.jsonl`, never in `transcript.jsonl` |
+| **They're just quiet / Hide** | a problem card | Hides that card until the problem changes; if it clears and comes back, the card shows again. A card saying transcription stopped cannot be hidden | Nothing: the problem itself is on the timeline as before |
+| **pick call audio › / pick microphone ›**, **Sound settings ›** | a problem card; the **⋯** menu | Opens Windows' (or macOS's) sound settings, where you pick the device | Any device switch it leads to, as a switch on the timeline |
 
 The overlay shows the state the interview actually reached, not just the
 button you clicked.
 
-**Fold it into a floater (▁).** While recording, the **▁** next to the size
-control folds the panel into a small pill: the record dot and timer, one light
-with a word, the questions asked as a small bar (when there is a script), and the
-coach dot (lit while a suggestion is on the panel; it blinks for a few seconds
-when a new one arrives). The light is green **OK** when everything is fine.
-Amber means look at the panel: **CALL?** or **MIC?** (that side's audio or
-transcript), **LAG**, **COACH?**, or **SWITCHED** (a device just changed). Grey
-**MIC OFF** means you released the microphone, and red **STOPPED** means
-transcription stopped. A click on the pill opens the panel. A drag moves the pill;
+**The live panel.** Under the timer, the **⋯** menu and the fold glyph, one
+line says whether the call is being heard: a **You** and a **Them** meter (four
+bars each, lit by how loud that side is right now; a recording with no
+microphone shows no **You** meter) and, on the right, **● live** in green, or
+the problem in amber or red: **can't hear them**, **can't hear you**, **not
+transcribing**, **falling behind**, **coach not answering**, **device
+switched**, or **transcription stopped**. The meter of the side with the
+problem turns amber. **mic off** in grey means you released the microphone.
+When there is a problem, a card under that line says it in plain words, with
+the remedy the app knows (for example "Nothing from the call. Are they still
+unmuted?") and, where a device is the likely cause, **pick call audio ›** or
+**pick microphone ›**. Under it comes what the call needs: on an interview with
+a survey, **NEXT · k of n**, the question, one coach line and the last three
+lines of the transcript, labelled **YOU** and **THEM** (the newest marked
+green); on an interview with no survey, **COACH SUGGESTS** and the coach's
+line, with the transcript lines folded; on a **Just transcript** call, the last
+five lines, **★ Mark this moment** and "No coach on this call · nothing sent to
+the AI live". Fold or unfold the lines with **CAPTIONS ▾**; the overlay
+remembers it for each kind of call. The lines are cut to their last words and
+never reordered; the whole transcript is read after the call. A call started
+from the overlay no longer opens the live view in your browser: the panel
+carries what you used it for. `python -m app start` from a terminal still
+opens it.
+
+**Fold it into a floater (▁).** While recording, the **▁** next to the **⋯**
+menu folds the panel into a small pill: the record dot and timer, the **You**
+and **Them** meters, then one of: the problem in amber (the same words as the
+health line, and the pill's border turns amber), the questions asked as
+**k/n** (when there is a script), or **★N** on a **Just transcript** call with
+marks. When transcription drops mid-call (a network blip, a
+dead connection), it reconnects on its own and goes back to green once it is
+steady again; a Windows notification says when it stopped and when it is back.
+The last 30 seconds or so before it comes back are still transcribed; anything
+said earlier in a longer outage is not. A click on the pill opens the panel. A drag moves the pill;
 it snaps to a screen edge when dropped close to one, and comes back to the same
-spot next time (`.overlay-position.json`). The pill has no Stop and no mute: open
+spot next time (`.overlay-position.json`). The panel and the pill always stay
+on a connected screen: if a monitor is unplugged or the resolution changes,
+the overlay moves back onto the nearest screen within a couple of seconds. The pill has no Stop and no mute: open
 the panel for those (the tray's Quit opens it to ask). It never opens by itself, and it goes back to the panel when
 the recording ends.
 
@@ -424,31 +521,83 @@ get the previous behaviour exactly: devices are chosen once at the start, with
 no following and no MIC/CALL notices. If a recording misbehaves in a way that
 looks like device switching, try this first.
 
-**Every recording has the switch, unfiled ones too.** An unfiled recording gets
-a **general** coach: interviewing advice with no brief, survey or past facts
-behind it, tagged "general" on the coach header, and no next-question panel
-(there is no survey). Each recording starts the way you last left the coach
-for that kind: unfiled recordings start **off** until you first turn one on
-(off costs nothing), projects start **on**. The overlay remembers this in
+**Every recording has the switch, unfiled ones too.** An unfiled recording, and
+a project with neither a brief nor a survey yet, gets a **general** coach:
+interviewing advice with no brief, survey or past facts behind it, tagged
+"general" on the coach header, and no next-question panel (there is no survey).
+Each recording starts the way you last left the coach for that kind: unfiled
+recordings start **off** until you first turn one on (off costs nothing),
+projects (prepared or not) start **on**. The overlay remembers this in
 `.overlay-settings.json` at the repo root; delete it to go back to those
 defaults. From a terminal, `start --general-coach` and
 `start --coach-start off|muted|on` do the same.
 
-**Recording a project with no AI model listening.** In the project list, click
-**record only** at the right of the project instead of its name. That recording
-starts with the coach off from its first second, so nothing said while it is off
-goes to the coach or to the script tracker, even after you turn the coach on (see the
-off row above). Turning the coach off after an ordinary start is not the same: what
-was said before you clicked off was sent while the coach was on. The
-recording is filed in the project as usual, so its brief, survey and hypotheses still
-apply to `extract`, `synthesize`, `prep` and the hub afterwards, and the script stays
-readable on the overlay (step it with **asked ›** and **skip ›**). **record only** is
-for this call: the next ordinary recording still starts the way you last left the
-coach. It is not fully offline: the audio still goes to the transcription service
-(Soniox), as in every recording, and `extract` and the other post-call commands send
-the transcript to the AI model when you run them. From a terminal,
-`start --coach-start off --project <path>` does the same; `start --no-coach
---project <path>` also records a filed project with no coach, but loads no script at all.
+**Recording a project with no AI model listening.** Choose **Turn coach off** in
+the recording panel's **⋯** menu; the next recording of a project then starts off as well, since
+each kind starts the way you last left it. A recording that starts off sends
+nothing said while it is off to the coach or to the script tracker, even after
+you turn the coach on (see the off row above). Turning the coach off after an
+ordinary start is not the same: what was said before you clicked off was sent
+while the coach was on. The picker no longer has a per-call **record only**
+link (UX redesign, 2026-12-15); for one call that must start off without
+changing what the overlay remembers, use a terminal:
+`start --coach-start off --project <path>`. The recording is filed in the
+project as usual, so its brief, survey and hypotheses still apply to `extract`,
+`synthesize`, `prep` and the hub afterwards, and the script stays readable on
+the overlay (step it with **asked ›** and **skip ›**). It is not fully offline:
+the audio still goes to the transcription service (Soniox), as in every
+recording, and `extract` and the other post-call commands send the transcript to
+the AI model when you run them. `start --no-coach --project <path>` also records
+a filed project with no coach, but loads no script at all.
+
+**Recording a call that is not an interview.** A sales call, a partner call or any
+other call you want written down but not counted as research: select the
+project, set the switch to **Just transcript**, and hold to start. The call records with no coach and no
+script, and it is kept out of everything that reads interviews: it is never
+counted, extracted, critiqued, indexed, synthesized or shown in the hub, and
+`extract <session>` refuses it. Claude Code reads it through the MCP tool
+`get_transcript` (list the project's calls, or read one call's speaker turns).
+A moment you marked with **★ Mark this moment** comes back as an entry
+`{"marker": "★", "at_s": <seconds>}` between the turns where you marked it, and a
+turn never runs across a marker; `/discovery:debrief` keeps the markers in the
+transcript it writes and covers what was said around each.
+`forget` removes it like any session. On the unfiled row it is filed under
+`_unfiled`, and `get_transcript` reads it there with the project `_unfiled`.
+From a terminal: `start --no-coach --transcript-only --project <path>`.
+The audio still goes to the transcription service, as in every recording.
+
+#### Letting your agent read interview transcripts
+
+By default `get_transcript` never returns an interview. To let your own Claude
+Code read a project's interviews too (for example to write takeaways or a
+follow-up message with `/discovery:debrief`), add one line to that project's
+`project.json`:
+
+```json
+{ "agent_transcripts": true }
+```
+
+Only the value `true` turns it on; anything else, or no line, keeps it off. It
+covers that project only, not the projects under it. Once it is on, any agent
+that runs this machine's MCP server can read the full words of every call in
+that project, both sides. Leave it off for a project whose interviewees were
+promised that their words stay on this laptop.
+
+**Keeping what was on screen.** During any call, choose **Share the call's tab
+›** in the panel's **⋯** menu. A page opens in your browser: click **Share the call's tab**, pick the Meet
+or Zoom tab in Chrome's dialog, and leave the page open. You can switch tabs
+freely. Every 2 seconds the page looks at the tab, and keeps a still when the
+picture changed, plus one a minute when it did not. The stills go to the call's
+folder as `frames/000001.webp` and on, with `frames.jsonl` giving each one's time
+and seconds since the call started, so they line up with the transcript. A call
+keeps at most 512 MB of stills; past that the page says the call stopped taking
+them. `start` also prints the page's address as `Share a tab:`. Only the
+picture is taken, never the tab's sound (the app already records the call). Press
+Chrome's **Stop sharing** to stop; the page says when it stopped or when the call
+ended. A moving camera tile counts as a change, so expect about one still every
+2 seconds while someone's video is on screen. Nothing is sent anywhere, and
+`forget` removes the stills with the call. Reading them from Claude Code through
+MCP is not built yet: for now they are files in the session folder.
 
 **Pre-flight rules — not fixable in code, read them every time:**
 
@@ -1552,7 +1701,8 @@ against the standard library, no new dependency.
 **What it will and will not hand over.** It is READ-ONLY: seven tools, none of
 which writes a byte. It exposes extracted CLAIMS, hypothesis standings and
 interview metadata — never `quoted_text`, never a transcript segment, never
-audio. This is the only surface in this project that hands the corpus to a
+audio. The one exception is `get_transcript` (transcript-only calls, and a
+project's interviews only when it opts in with `"agent_transcripts": true`). This is the only surface in this project that hands the corpus to a
 process you did not write, so the quote boundary is enforced structurally
 (every projection is written out field by field) and pinned by a test.
 
@@ -1637,8 +1787,12 @@ Then restart Claude Code, and in each product repository run
 product repository's `discovery-proposals.md`, which you enter here through
 `author`. `/discovery:synthesize` rebuilds the opportunity tree from this
 checkout (found through `DISCOVERY_COPILOT_HOME` when you run it from a product
-repository) after showing the cost and getting your OK. Nothing else in the plugin
-writes to this checkout.
+repository) after showing the cost and getting your OK. `/discovery:debrief
+[<project>/<call id>]` turns one call into a transcript, a takeaways file and a
+follow-up message in the product repository's `discovery/` folder, and puts the
+message on the clipboard (the call-done card copies this command for you; see
+[After the call](#after-the-call)). Nothing else in the plugin writes to this
+checkout.
 
 - **The checkout is named only through `DISCOVERY_COPILOT_HOME`.** Claude Code
   copies an installed plugin into its own cache, so no relative path can
@@ -1653,7 +1807,7 @@ writes to this checkout.
   before writing its own settings file; approve it.
 
 
-### The twelve tools
+### The thirteen tools
 
 | Tool | Answers |
 | --- | --- |
@@ -1668,6 +1822,7 @@ writes to this checkout.
 | `get_mirror` | your habits as an interviewer across interviews: flags, trend, walked-past moments (no words) |
 | `get_themes` | claims no hypothesis predicted that recur across interviews (claims, never quotes) |
 | `get_tree` | the opportunity solution tree: the synthesized one when fresh, plus your own classifications (outcome, opportunities, solutions, per-interview counts); candidate themes only when there is no synthesis (labels and counts only) |
+| `get_transcript` | calls recorded as **transcript only** (sales, partner and other non-interview calls), plus a project's interviews when its `project.json` has `"agent_transcripts": true`: the list (each with its kind), or one call's speaker turns. The one tool that returns spoken words |
 | `get_synthesis` | the cached `synthesize` tree: outcome, nested opportunities, solutions and assumptions with code-computed statuses, each node's claims grouped by interview, unplaced hypotheses, opinions, warnings and the diff against the previous tree (claims, never quotes; never calls a model) |
 
 ### `scope`: one node, or a whole sub-tree
