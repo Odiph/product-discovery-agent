@@ -9,7 +9,8 @@ On top of the transcript sits a **live coach**: during the call it suggests
 your next question, held to the Mom Test (ask about past behaviour, never
 pitch, never fish for compliments), and grounded in the survey and hypotheses
 you wrote beforehand. Afterwards it extracts claims into a local evidence
-corpus and shows where each hypothesis stands across interviews. Windows only.
+corpus and shows where each hypothesis stands across interviews. Windows, and
+macOS (experimental).
 
 **No code yet?** Start with [version 0](version-0.md): the same process as
 one prompt and a checklist.

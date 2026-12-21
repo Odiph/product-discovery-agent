@@ -9,6 +9,10 @@ where their provenance is recorded.
 
 ## The story
 
+*This is a planted test, written to show a common way discovery goes wrong. It is
+not an account of real interviews, and every number below comes from the invented
+transcripts in this folder.*
+
 **Shmuber Eats (demo project)** is a grocery delivery app. A household orders
 from a local supermarket, a picker shops the order, and it arrives in a two-hour
 window the same day or the next. The beta runs in one metro area. Many
