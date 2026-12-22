@@ -32,9 +32,10 @@ from app.control import (
 )
 from app.overlay import links, new_project
 from app.overlay.coach_memory import DEFAULT_START, KIND_PROJECT, KIND_UNFILED
+from app.overlay.debrief_prompt import debrief_prompt
 from app.overlay.model import (
     COPIED_TEXT, STATE_CALL_DONE, STATE_IDLE, STATE_NEW_PROJECT, STATE_PICKING, STATE_RECORDING,
-    STATE_STOPPING, OverlayState, debrief_command,
+    STATE_STOPPING, OverlayState,
 )
 from app.overlay.picker_model import PickerRow, prettify
 from app.overlay.picker_prefs import CALL_INTERVIEW, CALL_TRANSCRIPT, CALL_TYPES, default_selection
@@ -266,12 +267,12 @@ class OverlayController:
     # --- the call-done card (UX redesign phase 3) --------------------------
 
     def on_copy_debrief(self) -> None:
-        """Copies `/discovery:debrief <project>/<id>` for Claude Code."""
+        """Copies the request to debrief this call, for Claude Code."""
         state = self.state
         if state.phase != STATE_CALL_DONE or state.done_project is None or state.done_session_dir is None:
             return
         try:
-            self._window.copy_to_clipboard(debrief_command(state.done_project, state.done_session_dir))
+            self._window.copy_to_clipboard(debrief_prompt(state.done_project, state.done_session_dir))
         except Exception as exc:  # noqa: BLE001 -- a clipboard failure must not take the card down
             logger.warning("copying the debrief command failed error_type=%s", type(exc).__name__)
             self._render(state.with_done_note("could not copy: the clipboard is busy, try again"))

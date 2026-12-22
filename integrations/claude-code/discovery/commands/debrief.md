@@ -11,6 +11,14 @@ This writes notes for the operator. It is not evidence: never present anything
 from a transcript as a finding about customers, and never feed it to the
 evidence commands.
 
+**If the `discovery-copilot` server is missing or fails**, stop: do not look for
+the call's files yourself. Tell the operator to set `DISCOVERY_COPILOT_HOME` to
+their Product Discovery Agent checkout (for example
+`setx DISCOVERY_COPILOT_HOME "C:\path\to\discovery-copilot"` on Windows; on
+macOS, in `~/.zshrc`, export it and `DISCOVERY_COPILOT_PYTHON="bin/python"`),
+then quit Claude Code and the terminal or editor it runs in completely, open
+them again and run this command once more.
+
 1. **Find the project.** Use the `<project>/` part of the argument if there is
    one. Otherwise read `.discovery-copilot.json` at this repository's root. If
    neither names a project, call `list_projects` and ask which one, listing the

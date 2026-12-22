@@ -21,7 +21,7 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
-from app import project_meta
+from app import project_meta, project_names
 from app import projects as projects_mod
 from app.coach import ost
 from app.overlay.picker_model import LABEL_KEY
@@ -32,6 +32,7 @@ ERROR_BLANK = "Give the project a name"
 ERROR_NO_LETTERS = "Use letters or numbers in the name"
 ERROR_DUPLICATE = "A project with that name already exists"
 ERROR_RESERVED = "That name is reserved"
+ERROR_FORMER = "That is another project's old name"
 
 _NOT_SLUG = re.compile(r"[^a-z0-9]+")
 
@@ -75,10 +76,16 @@ def validate_name(name: str, *, repo_root: Optional[Path] = None) -> Optional[st
         projects_mod.normalize(slug)
     except projects_mod.ProjectPathError:
         return ERROR_RESERVED
-    if slug.startswith("_"):
+    if slug.startswith("_") or slug in projects_mod.NON_NODE_DIR_NAMES:
         return ERROR_RESERVED
     if os.path.normcase(slug) in _existing_slugs(repo_root):
         return ERROR_DUPLICATE
+    # Links to a renamed project still use its old name; a new project under
+    # it would hand them another customer's calls.
+    old_names = {os.path.normcase(old.split("/")[0]) for old, now in project_names.former_names(repo_root=repo_root)
+                 if os.path.normcase(old.split("/")[0]) != os.path.normcase(now.split("/")[0])}
+    if os.path.normcase(slug) in old_names:
+        return ERROR_FORMER
     return None
 
 

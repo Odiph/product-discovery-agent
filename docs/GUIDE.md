@@ -181,6 +181,26 @@ transcript keeps whatever partial tail was mid-write. Or
 double-click `start-overlay.bat` or `open-console.bat`; both are
 workspace-relative and run from wherever the repository is checked out.
 
+### Updating
+
+Close the app, then in its folder:
+
+```
+git pull
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Run the second line every time (on macOS,
+`.venv/bin/python -m pip install -r requirements.txt`): a new version can need a
+new package. Your projects, recordings and `.env` are not touched.
+
+If you use the Claude Code plugin, update it too, then restart Claude Code:
+
+```
+claude plugin marketplace update discovery-copilot-local
+claude plugin update discovery@discovery-copilot-local
+```
+
 ### macOS
 
 **Experimental.** Tested on an Apple-silicon Mac: install, the demo, the
@@ -375,8 +395,10 @@ When you stop a recording yourself and it closes cleanly, the panel shows
 and, for a call with a script, how much of it was covered ("Covered 7 of 9
 questions"). From there:
 
-- **COPY DEBRIEF COMMAND** puts `/discovery:debrief <project>/<call id>` on the
-  clipboard. Paste it into Claude Code, in the repository where you keep your
+- **COPY DEBRIEF COMMAND** puts a request to run
+  `/discovery:debrief <project>/<call id>` on the clipboard, with the setup steps
+  for this checkout in case the plugin is missing: Claude then says what is
+  missing and offers to fix it. Paste it into Claude Code, in the repository where you keep your
   notes: it reads the call, writes a transcript and a takeaways file into that
   repository's `discovery/` folder (in the format of the files already there),
   and puts a follow-up message for the other person on the clipboard, in the
@@ -1781,7 +1803,14 @@ claude plugin marketplace add "C:\path\to\product-discovery-agent\integrations\c
 claude plugin install discovery@discovery-copilot-local
 ```
 
-Then restart Claude Code, and in each product repository run
+On macOS (experimental), instead of `setx`, add these lines to `~/.zshrc`:
+
+```
+export DISCOVERY_COPILOT_HOME="/path/to/product-discovery-agent"
+export DISCOVERY_COPILOT_PYTHON="bin/python"
+```
+
+Then quit Claude Code and the terminal or editor it runs in, open them again, and in each product repository run
 `/discovery:link-discovery <project>`. After that, `/discovery:evidence
 <question>` answers from the interviews with citations, and
 `/discovery:interview-gap` drafts hypotheses and survey questions into the
@@ -1792,8 +1821,28 @@ repository) after showing the cost and getting your OK. `/discovery:debrief
 [<project>/<call id>]` turns one call into a transcript, a takeaways file and a
 follow-up message in the product repository's `discovery/` folder, and puts the
 message on the clipboard (the call-done card copies this command for you; see
-[After the call](#after-the-call)). Nothing else in the plugin writes to this
-checkout.
+[After the call](#after-the-call)). `/discovery:rename-project` renames a project
+in this checkout; Claude also offers it when you say that a company or product
+has a new name. Nothing else in the plugin writes to this checkout.
+
+#### Renaming a project
+
+Tell Claude the new name, or from a terminal in this checkout, with the app
+closed:
+
+```
+.venv\Scripts\python.exe -m app rename-project acme "Orchard Co"
+```
+
+It shows what would change; add `--yes` to do it. The folder, the name in the
+picker, the call records, documents indexed from inside the project and the
+app's last choice change together, or not at all. Add `--folder orchard` to pick
+the folder name yourself, which a name in Hebrew or another non-Latin script
+needs. Transcripts, briefs and claims keep the wording they have. The old name
+keeps working in scripts, saved debrief messages and linked repositories. It
+refuses while the app is running or a call may still be recording, and when the
+new name is taken. If the computer stops halfway, run it again and it finishes.
+A new project cannot take another project's old name.
 
 - **The checkout is named only through `DISCOVERY_COPILOT_HOME`.** Claude Code
   copies an installed plugin into its own cache, so no relative path can

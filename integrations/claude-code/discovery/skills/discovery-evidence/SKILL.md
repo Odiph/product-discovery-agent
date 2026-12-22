@@ -104,5 +104,8 @@ hypotheses and survey.
   quote is a signal to use the claim instead.
 - **Never start a recording** (`python -m app start`, the console or the
   overlay). An interview is a live event the operator runs.
-- Nothing here writes to the Product Discovery Agent. If a task seems to need that,
-  hand the operator the command.
+- **When a company, product or project gets a new name**, offer to rename its
+  discovery project with `/discovery:rename-project`. Never rename its folder or
+  edit its files yourself.
+- Apart from the plugin's own commands, nothing here writes to the Product
+  Discovery Agent. If a task seems to need that, hand the operator the command.

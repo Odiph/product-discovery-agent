@@ -51,6 +51,7 @@ from app.capture.pa_compat import pyaudio  # PyAudioWPatch on Windows, sounddevi
 
 from app import config as config_mod
 from app import project_meta
+from app import project_names
 from app import projects as projects_mod
 from app.interrupt import ignore_stop_signals, install_stop_handler
 from app.control import (
@@ -110,6 +111,7 @@ from app import (
     coverage_cli, demo_cli, setup_cli, evidence_cli, extract_all as extract_all_mod, import_cli, kb_cli, mirror_cli, missed_cli,
     prep_cli, process_cli, themes_cli, tree_cli,
 )
+from app import rename_cli
 from app import session_reminders
 from app import synthesis_cli
 from app import synthesis_next
@@ -1049,6 +1051,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     coverage_cli.add_parser(subparsers, _add_project_argument)
     evidence_cli.add_parsers(subparsers, _add_project_argument)
     import_cli.add_parser(subparsers, _add_project_argument)
+    rename_cli.add_parser(subparsers)
     kb_cli.add_parsers(subparsers, _add_project_argument)
     mirror_cli.add_parser(subparsers, _add_project_argument)
     missed_cli.add_parser(subparsers, _add_project_argument)
@@ -3711,10 +3714,26 @@ def run_evidence_step(args: argparse.Namespace) -> int:
     return evidence_cli.run_confirm_speakers(session_dir, args, context_dir=cfg.context_dir)
 
 
+def _with_current_project_names(args: argparse.Namespace) -> argparse.Namespace:
+    """Sends a renamed project's old name on to its present one, once, before
+    any command reads it. Said on stderr, so a script's owner can update it."""
+    def current(name: str) -> str:
+        now = project_names.current_path(name)
+        if now != name:
+            print(f"NOTE: {name} is now {now}", file=sys.stderr)
+        return now
+
+    changed = {field: current(value) for field in ("project", "to")
+               if isinstance(value := getattr(args, field, None), str)}
+    if getattr(args, "read_from", None):
+        changed["read_from"] = [current(name) for name in args.read_from]
+    return argparse.Namespace(**{**vars(args), **changed})
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     configure_logging()
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    args = _with_current_project_names(parser.parse_args(argv))
     try:
         if args.command == "start":
             # Native crashes (a PyAudio access violation) print a stack to
@@ -3749,6 +3768,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return run_forget(args)
         if args.command == "move-call":
             return run_move_call(args)
+        if args.command == "rename-project":
+            return rename_cli.run(args)
         if args.command in ("diarize-after", "confirm-speakers"):
             return run_evidence_step(args)
         if args.command == "kb":

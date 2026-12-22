@@ -8,7 +8,7 @@
     {
       "name": "discovery",
       "source": "./discovery",
-      "description": "Ground product decisions in this machine's customer-interview evidence: a read-only MCP server, a skill for reasoning with the evidence, and commands to bind a repository to one project."
+      "description": "Ground product decisions in this machine's customer-interview evidence: a read-only MCP server, a skill for reasoning with the evidence, and commands to link a repository to one project, debrief a call and rename a project."
     }
   ]
 }

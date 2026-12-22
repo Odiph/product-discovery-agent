@@ -121,7 +121,7 @@ here is the real measurement.)
 
 ## THE MODEL SWAP WAS RUN. MODE 2 IS A MODEL PROBLEM; MODE 1 IS NOT (2026-08-16)
 
-Same transcript (`20260815T222827`), same prompt, same pipeline,
+Same transcript, same prompt, same pipeline,
 `EXTRACT_MODEL=claude-opus-5`. The two effects are separable because the
 guard shipped FIRST, on purpose.
 

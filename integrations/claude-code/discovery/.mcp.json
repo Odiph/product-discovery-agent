@@ -2,8 +2,8 @@
   "mcpServers": {
     "discovery-copilot": {
       "type": "stdio",
-      "command": "${DISCOVERY_COPILOT_HOME}/.venv/Scripts/python.exe",
-      "args": ["-m", "app.mcp"],
+      "command": "${DISCOVERY_COPILOT_HOME}/.venv/${DISCOVERY_COPILOT_PYTHON:-Scripts/python.exe}",
+      "args": ["-P", "-m", "app.mcp"],
       "env": {
         "PYTHONPATH": "${DISCOVERY_COPILOT_HOME}"
       }

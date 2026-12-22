@@ -547,7 +547,7 @@ _TRANSCRIPT_HEADER = "Transcript so far (both speakers, in order):"
 # cycles, which is the only way a cache entry is ever READ rather than merely
 # written.
 #
-# Measured on session 20260813T213559: the transcript grew 469 segments over
+# Measured on one recorded session: the transcript grew 469 segments over
 # 184 cycles (~2.5 per cycle), so a chunk of 25 re-writes the cached prefix
 # roughly every 10 cycles and serves the other nine from cache. The uncached
 # tail averages half a chunk -- about 12 segments, ~230 tokens -- which is
@@ -671,7 +671,7 @@ def already_proposed_block(recently_shown: Sequence[str]) -> str:
 # this function grew from two one-liners into what it is now.
 #
 # **The defect it responds to, on real recorded evidence.** In the coached
-# interview of 2026-08-15 (`projects/demo-claudictive/sessions/20260815T222827`)
+# interview of 2026-08-15,
 # one suggestion out of 29 came back in Hebrew -- seq=57, trigger_seq=54,
 # move=deepen, banded `clean`, and SHOWN. The interview was English-only per
 # the 2026-08-14 decision. Detection was not at fault and neither was the
@@ -905,7 +905,7 @@ possibly refer to what was just said is not."""
 #    indistinguishable from a critic stuck on "clean". Worked examples are the
 #    cheapest thing that moves an unvalidated classifier toward a written
 #    standard, and every one below is a REAL candidate the coach produced in
-#    session 20260813T213559 -- paired with the band that run actually gave
+#    one recorded run -- paired with the band that run actually gave
 #    it -- rather than an invented illustration.
 # 2. Clearing the prompt-cache floor. The critique prefix measured ~2,022
 #    tokens against this model's 4,096-token minimum cacheable prefix, so it

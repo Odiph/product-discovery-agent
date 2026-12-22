@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import textwrap
 from dataclasses import dataclass, field, replace
-from pathlib import PureWindowsPath
 from typing import Any, Literal, Mapping, Optional
 
 from app.control import COACH_STATE_ASKED_ALREADY, COACH_STATE_ASKED_CLOSED
@@ -294,7 +293,6 @@ CLOSE_TEXT = "Close"
 COPIED_TEXT = "Copied. Paste it into Claude Code."
 FILE_UNDER_HEADING = "FILE UNDER"
 FILE_HERE_TEXT = "FILE HERE"
-DEBRIEF_COMMAND = "/discovery:debrief"
 
 
 def format_length(seconds: int) -> str:
@@ -304,12 +302,6 @@ def format_length(seconds: int) -> str:
     minutes, secs = divmod(rest, 60)
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
-
-def debrief_command(project: str, session_dir: str) -> str:
-    """What the card copies: the plugin command naming this call. The folder
-    name is the session id. `PureWindowsPath` splits on either slash, so a
-    POSIX path (macOS) and a Windows one both give it."""
-    return f"{DEBRIEF_COMMAND} {project}/{PureWindowsPath(session_dir).name}"
 
 # A GENERAL coach (an unfiled recording, 2026-11-27): no brief or survey behind
 # it. The header says so, and switched off it says what turning on would give.

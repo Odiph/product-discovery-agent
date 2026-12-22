@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from app import project_meta as project_meta_mod
+from app import project_names
 from app import projects as projects_mod
 from app.coach import context as coach_context
 from app.coach import corpus as coach_corpus
@@ -121,7 +122,8 @@ def _require_project(arguments: "Mapping[str, Any]", *, repo_root: "Optional[Pat
             f"'project' is required and must be a string, got {type(raw).__name__}"
         )
     try:
-        return projects_mod.resolve(raw, repo_root=repo_root)
+        # A renamed project still answers to its old name.
+        return projects_mod.resolve(project_names.current_path(raw, repo_root=repo_root), repo_root=repo_root)
     except projects_mod.ProjectPathError as exc:
         # The one exception message that IS forwarded: it is about the
         # caller's own argument, which the caller already has, and it never

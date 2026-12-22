@@ -1,7 +1,7 @@
 """What the coach has already proposed, and whether a new candidate is the
 same thing again.
 
-**Why this module exists.** The first scored eval run (session 20260813T213559,
+**Why this module exists.** The first scored eval run (one session,
 26 minutes, 584 candidates) generated one single question -- "walk me through
 the last time you removed something from your gaming machine" -- **67 times,
 and showed it 64 times**. A second, "what is on your second screen while you
