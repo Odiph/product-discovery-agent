@@ -77,7 +77,7 @@ sherpa-onnx==1.13.8
 # against the usual two-week rule: every older release carries known CVEs
 # (pip-audit 2026-11-09: 6.21.1 has five, the last fixed in 6.21.4), and 6.21.4 audits
 # clean. Text extraction only -- no image or crypto extras.
-pypdf==6.21.4
+pypdf==7.2.0
 
 # 2026-11-14 (the operator's go-ahead): decoding a recording
 # (m4a, mp3, opus, ...) to the 16 kHz mono WAV the file pass reads, for
